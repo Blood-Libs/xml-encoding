@@ -1,5 +1,7 @@
 # `xml_encoding`
 
+[![BloodPkg](https://bloodpkg.org/badge/blood-libs/xml-encoding.svg)](https://bloodpkg.org/pkg/blood-libs/xml-encoding/)
+
 <!-- blood-libs:install:start -->
 > **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/xml-encoding@v0.2.0 --name xml_encoding` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
 <!-- blood-libs:install:end -->
