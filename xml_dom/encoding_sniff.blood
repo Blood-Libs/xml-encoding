@@ -1,0 +1,156 @@
+// XML 1.0 Appendix F encoding autodetection & WHATWG decoding bridge (`xml_encoding.encoding`).
+namespace xml_encoding.xml_dom
+
+/// Decoded raw XML input along with detected encoding metadata.
+priv struct DecodedXml {
+    priv text: str,
+    priv encoding: xml_encoding.encoding.Encoding,
+    priv declared_label: Option<str>,
+}
+
+/// Extracts `encoding="..."` or `encoding='...'` from an ASCII-compatible XML declaration prefix.
+priv fn sniff_xml_decl_encoding(bytes: [u8]) -> Option<str> {
+    let n: u64 = bytes.len
+    if n < 15u64 {
+        return .None
+    }
+    // Must start with `<?xml` followed by XML whitespace.
+    if bytes[0u64] != 60u8 || bytes[1u64] != 63u8
+        || bytes[2u64] != 120u8 || bytes[3u64] != 109u8 || bytes[4u64] != 108u8
+        || !is_xml_space_byte(bytes[5u64])
+    {
+        return .None
+    }
+    // Bound prescan to the closing `?>` within first 256 bytes.
+    let lim: u64 = if n < 256u64 { n } else { 256u64 }
+    let end: u64 = lim
+    let j: u64 = 5u64
+    while j + 1u64 < lim {
+        if bytes[j] == 63u8 && bytes[j + 1u64] == 62u8 {
+            end = j
+            break
+        }
+        j += 1u64
+    }
+    let i: u64 = 5u64
+    while i < end {
+        while i < end && is_xml_space_byte(bytes[i]) {
+            i += 1u64
+        }
+        if i >= end { break }
+        // Read ASCII attribute name
+        let name_start: u64 = i
+        while i < end && !is_xml_space_byte(bytes[i]) && bytes[i] != 61u8 {
+            i += 1u64
+        }
+        let name_end: u64 = i
+        while i < end && is_xml_space_byte(bytes[i]) {
+            i += 1u64
+        }
+        if i >= end || bytes[i] != 61u8 {
+            return .None
+        }
+        i += 1u64
+        while i < end && is_xml_space_byte(bytes[i]) {
+            i += 1u64
+        }
+        if i >= end {
+            return .None
+        }
+        let quote: u8 = bytes[i]
+        if quote != 34u8 && quote != 39u8 {
+            return .None
+        }
+        i += 1u64
+        let val_start: u64 = i
+        while i < end && bytes[i] != quote {
+            i += 1u64
+        }
+        if i >= end {
+            return .None
+        }
+        let val_end: u64 = i
+        i += 1u64
+        // Check if attribute name is `"encoding"` (8 bytes: e n c o d i n g)
+        if (name_end - name_start) == 8u64
+            && bytes[name_start] == 101u8
+            && bytes[name_start + 1u64] == 110u8
+            && bytes[name_start + 2u64] == 99u8
+            && bytes[name_start + 3u64] == 111u8
+            && bytes[name_start + 4u64] == 100u8
+            && bytes[name_start + 5u64] == 105u8
+            && bytes[name_start + 6u64] == 110u8
+            && bytes[name_start + 7u64] == 103u8
+        {
+            let label: str = std.text.with_capacity(val_end - val_start)
+            for k in val_start..val_end {
+                let b: u8 = bytes[k]
+                if b >= 128u8 {
+                    return .None
+                }
+                label.push_byte(b)
+            }
+            return .Some(label)
+        }
+    }
+    .None
+}
+
+/// Detects encoding (BOM, UTF-16 byte patterns, or `<?xml encoding="..."?>`) and decodes `bytes` to UTF-8.
+priv fn decode_xml_bytes(bytes: [u8]) -> DecodedXml fails { Error } {
+    // 1. BOM sniffing via `xml_encoding.encoding`
+    if xml_encoding.encoding.for_bom(bytes) is .Some(bom) {
+        let payload: [u8] = bytes[bom.len..bytes.len]
+        let dec: xml_encoding.encoding.DecodeResult = bom.encoding.decode_without_bom_handling(payload)
+        if dec.had_errors {
+            fail .InvalidEncodingData { pos: TextPos.new(1u64, 1u64, bom.len) }
+        }
+        return DecodedXml {
+            text: dec.text,
+            encoding: bom.encoding,
+            declared_label: .None,
+        }
+    }
+    // 2. BOM-less UTF-16BE / UTF-16LE heuristic per XML 1.0 Appendix F (`00 3C 00 3F` / `3C 00 3F 00`)
+    if bytes.len >= 4u64 {
+        if bytes[0u64] == 0u8 && bytes[1u64] == 0x3Cu8 && bytes[2u64] == 0u8 && bytes[3u64] == 0x3Fu8 {
+            let dec: xml_encoding.encoding.DecodeResult = xml_encoding.encoding.UTF_16BE.decode_without_bom_handling(bytes)
+            if dec.had_errors {
+                fail .InvalidEncodingData { pos: TextPos.new(1u64, 1u64, 0u64) }
+            }
+            return DecodedXml { text: dec.text, encoding: xml_encoding.encoding.UTF_16BE, declared_label: .None }
+        }
+        if bytes[0u64] == 0x3Cu8 && bytes[1u64] == 0u8 && bytes[2u64] == 0x3Fu8 && bytes[3u64] == 0u8 {
+            let dec: xml_encoding.encoding.DecodeResult = xml_encoding.encoding.UTF_16LE.decode_without_bom_handling(bytes)
+            if dec.had_errors {
+                fail .InvalidEncodingData { pos: TextPos.new(1u64, 1u64, 0u64) }
+            }
+            return DecodedXml { text: dec.text, encoding: xml_encoding.encoding.UTF_16LE, declared_label: .None }
+        }
+    }
+    // 3. Prescan ASCII-compatible `<?xml ... encoding="..."?>`
+    if sniff_xml_decl_encoding(bytes) is .Some(label) {
+        let .Some(enc) = xml_encoding.encoding.Encoding.for_label_no_replacement(label) else {
+            fail .UnsupportedEncoding { label, pos: TextPos.new(1u64, 1u64, 0u64) }
+        }
+        let dec: xml_encoding.encoding.DecodeResult = enc.decode_without_bom_handling(bytes)
+        if dec.had_errors {
+            fail .InvalidEncodingData { pos: TextPos.new(1u64, 1u64, 0u64) }
+        }
+        return DecodedXml {
+            text: dec.text,
+            encoding: enc,
+            declared_label: .Some(label),
+        }
+    }
+    // 4. Default XML encoding: UTF-8
+    let dec: xml_encoding.encoding.DecodeResult = xml_encoding.encoding.UTF_8.decode_without_bom_handling(bytes)
+    if dec.had_errors {
+        fail .InvalidEncodingData { pos: TextPos.new(1u64, 1u64, 0u64) }
+    }
+    DecodedXml {
+        text: dec.text,
+        encoding: xml_encoding.encoding.UTF_8,
+        declared_label: .None,
+    }
+}

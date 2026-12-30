@@ -1,0 +1,161 @@
+// XML 1.0 character classification (W3C XML 1.0 Fifth Edition) and line/col calculation.
+namespace xml_encoding.xml_dom
+
+/// XML 1.0 `S` whitespace byte: `0x20 | 0x09 | 0x0A | 0x0D`.
+@inline
+priv fn is_xml_space_byte(b: u8) -> bool {
+    b == 0x20u8 || b == 0x09u8 || b == 0x0Au8 || b == 0x0Du8
+}
+
+/// XML 1.0 `[2] Char` scalar predicate.
+@inline
+priv fn is_xml_char(cp: u32) -> bool {
+    if cp < 0x20u32 {
+        cp == 0x09u32 || cp == 0x0Au32 || cp == 0x0Du32
+    } else if cp <= 0xD7FFu32 {
+        true
+    } else if cp >= 0xE000u32 && cp <= 0xFFFDu32 {
+        true
+    } else {
+        cp >= 0x10000u32 && cp <= 0x10FFFFu32
+    }
+}
+
+/// XML 1.0 `[4] NameStartChar` (without `:` when checking NCName; with `:` when checking Name).
+@inline
+priv fn is_xml_name_start_char(cp: u32, allow_colon: bool) -> bool {
+    if cp < 128u32 {
+        (cp >= 65u32 && cp <= 90u32)
+            || (cp >= 97u32 && cp <= 122u32)
+            || cp == 95u32
+            || (allow_colon && cp == 58u32)
+    } else {
+        (cp >= 0xC0u32 && cp <= 0xD6u32)
+            || (cp >= 0xD8u32 && cp <= 0xF6u32)
+            || (cp >= 0xF8u32 && cp <= 0x02FFu32)
+            || (cp >= 0x0370u32 && cp <= 0x037Du32)
+            || (cp >= 0x037Fu32 && cp <= 0x1FFFu32)
+            || (cp >= 0x200Cu32 && cp <= 0x200Du32)
+            || (cp >= 0x2070u32 && cp <= 0x218Fu32)
+            || (cp >= 0x2C00u32 && cp <= 0x2FEFu32)
+            || (cp >= 0x3001u32 && cp <= 0xD7FFu32)
+            || (cp >= 0xF900u32 && cp <= 0xFDCFu32)
+            || (cp >= 0xFDF0u32 && cp <= 0xFFFDu32)
+            || (cp >= 0x10000u32 && cp <= 0xEFFFFu32)
+    }
+}
+
+/// XML 1.0 `[4a] NameChar`.
+@inline
+priv fn is_xml_name_char(cp: u32, allow_colon: bool) -> bool {
+    if cp < 128u32 {
+        (cp >= 65u32 && cp <= 90u32)
+            || (cp >= 97u32 && cp <= 122u32)
+            || (cp >= 48u32 && cp <= 57u32)
+            || cp == 95u32
+            || cp == 45u32
+            || cp == 46u32
+            || (allow_colon && cp == 58u32)
+    } else {
+        is_xml_name_start_char(cp, false)
+            || cp == 0xB7u32
+            || (cp >= 0x0300u32 && cp <= 0x036Fu32)
+            || (cp >= 0x203Fu32 && cp <= 0x2040u32)
+    }
+}
+
+/// Computes 1-based `(line, col, byte_offset)` for a byte offset inside `src`.
+priv fn compute_text_pos(src: str, target_offset: u64) -> TextPos {
+    let lim: u64 = if target_offset < src.len() { target_offset } else { src.len() }
+    let line: u64 = 1u64
+    let col: u64 = 1u64
+    let i: u64 = 0u64
+    while i < lim {
+        let b: u8 = src.byte(i)
+        if b == 0x0Du8 {
+            line += 1u64
+            col = 1u64
+            if i + 1u64 < lim && src.byte(i + 1u64) == 0x0Au8 {
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+        } else if b == 0x0Au8 {
+            line += 1u64
+            col = 1u64
+            i += 1u64
+        } else if b < 128u8 {
+            col += 1u64
+            i += 1u64
+        } else {
+            let d: std.text.Decoded = std.text.decode_char(src, i)
+            col += 1u64
+            i += d.len
+        }
+    }
+    TextPos.new(line, col, lim)
+}
+
+/// Validates that every scalar in `src[start..end]` is a valid XML 1.0 `Char`.
+priv fn validate_xml_slice(full_src: str, start: u64, end: u64) fails { Error } {
+    let i: u64 = start
+    while i < end {
+        let b: u8 = full_src.byte(i)
+        if b < 128u8 {
+            if b < 0x20u8 && !is_xml_space_byte(b) {
+                fail .NonXmlChar { scalar: b.to_u32(), pos: compute_text_pos(full_src, i) }
+            }
+            i += 1u64
+        } else {
+            let d: std.text.Decoded = std.text.decode_char(full_src, i)
+            let cp: u32 = d.c
+            if !is_xml_char(cp) {
+                fail .NonXmlChar { scalar: cp, pos: compute_text_pos(full_src, i) }
+            }
+            i += d.len
+        }
+    }
+}
+
+/// Case-insensitive ASCII check for `"xml"`.
+priv fn is_ascii_xml_ci(s: str) -> bool {
+    if s.len() != 3u64 {
+        return false
+    }
+    let b0: u8 = s.byte(0u64)
+    let b1: u8 = s.byte(1u64)
+    let b2: u8 = s.byte(2u64)
+    (b0 == 120u8 || b0 == 88u8)
+        && (b1 == 109u8 || b1 == 77u8)
+        && (b2 == 108u8 || b2 == 76u8)
+}
+
+/// Normalizes XML 1.0 line endings (`\r\n` and `\r` -> `\n`).
+priv fn normalize_line_endings(s: str) -> str {
+    let has_cr: bool = for i in 0u64..s.len() {
+        if s.byte(i) == 0x0Du8 { break true }
+    } else {
+        false
+    }
+    if !has_cr {
+        return s.clone()
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    let n: u64 = s.len()
+    while i < n {
+        let b: u8 = s.byte(i)
+        if b == 0x0Du8 {
+            out.push_byte(0x0Au8)
+            if i + 1u64 < n && s.byte(i + 1u64) == 0x0Au8 {
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    out.to_str() ?? s.clone()
+}

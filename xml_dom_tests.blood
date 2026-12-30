@@ -1,0 +1,338 @@
+// Comprehensive test suite for `xml_encoding.xml_dom` (`roxmltree`-inspired DOM + XML 1.0 + encoding bridge).
+namespace xml_encoding.xml_dom
+
+priv fn parse_err(xml_src: str) -> Option<Error> {
+    try {
+        let _ = Document.parse(xml_src)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+priv fn parse_err_opts(xml_src: str, opts: ParsingOptions) -> Option<Error> {
+    try {
+        let _ = Document.parse_with_options(xml_src, opts)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+test "XML DOM navigation: root, children, siblings, descendants, ancestors, attributes, text" {
+    let src: str = """
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<!-- prolog comment -->
+<?style href="a.css"?>
+<catalog id="main" lang="pt-BR">
+  <book isbn="111" active="true">
+    <title>Dom Casmurro</title>
+    <author>Machado de Assis</author>
+  </book>
+  <book isbn="222">
+    <title>Grande Sertão: Veredas</title>
+  </book>
+</catalog>
+"""
+    let doc: Document = Document.parse(src)?
+    assert doc.xml_version() == "1.0"
+    assert doc.declared_encoding() == .Some("UTF-8")
+    assert doc.standalone() == .Some(true)
+
+    let root: Node = doc.root()
+    assert root.is_root()
+    assert root.parent() is .None
+
+    let catalog: Node = doc.root_element()
+    assert catalog.is_element()
+    assert catalog.has_tag_name("catalog")
+    assert catalog.attribute("id") == .Some("main")
+    assert catalog.attribute("lang") == .Some("pt-BR")
+    assert catalog.attribute("missing") is .None
+    assert catalog.attributes().len() == 2u64
+
+    // Prolog comment & PI precede root_element under doc.root()
+    let root_children: Vec<Node> = root.children()
+    assert root_children.len() == 3u64
+    assert root_children[0u64].is_comment()
+    assert root_children[0u64].text() == .Some(" prolog comment ")
+    assert root_children[1u64].is_pi()
+    assert root_children[1u64].pi() == .Some(ProcessingInstruction { target: "style", value: .Some("href=\"a.css\"") })
+    assert root_children[2u64].id == catalog.id
+
+    // Sibling & child traversal
+    let b1: Node = catalog.first_element_child() ?? catalog
+    assert b1.attribute("isbn") == .Some("111")
+    let b2: Node = b1.next_sibling_element() ?? catalog
+    assert b2.attribute("isbn") == .Some("222")
+    assert b2.next_sibling_element() is .None
+    let back_to_b1: Node = b2.prev_sibling_element() ?? catalog
+    assert back_to_b1.id == b1.id
+
+    let title1: Node = b1.first_element_child() ?? b1
+    assert title1.text() == .Some("Dom Casmurro")
+    assert title1.descendant_text() == "Dom Casmurro"
+    assert b1.descendant_text().contains("Machado de Assis")
+
+    // Ancestors: title1 -> book -> catalog -> root
+    let ancs: Vec<Node> = title1.ancestors()
+    assert ancs.len() == 4u64
+    assert ancs[0u64].id == title1.id
+    assert ancs[1u64].id == b1.id
+    assert ancs[2u64].id == catalog.id
+    assert ancs[3u64].is_root()
+
+    // Descendants include root itself
+    assert doc.descendants().len() == doc.node_count()
+}
+
+test "Namespaces XML 1.0: inheritance, shadowing, unbinding, xml prefix, and attributes" {
+    let src: str = """
+<root xmlns="urn:default" xmlns:a="urn:a" xml:lang="pt">
+  <child a:k="v1" plain="v2">
+    <a:item xmlns="urn:inner" xmlns:a="urn:a2" a:k="v3">
+      <nested xmlns=""/>
+    </a:item>
+  </child>
+</root>
+"""
+    let doc: Document = Document.parse(src)?
+    let root: Node = doc.root_element()
+    assert root.tag_name() == ExpandedName.new(.Some("urn:default"), "root")
+    assert root.attribute_ns(NS_XML_URI, "lang") == .Some("pt")
+    assert root.lookup_namespace_uri(.None) == .Some("urn:default")
+    assert root.lookup_namespace_uri(.Some("a")) == .Some("urn:a")
+
+    let child: Node = root.first_element_child() ?? root
+    assert child.has_tag_name_ns("urn:default", "child")
+    // Unprefixed attributes do NOT inherit default namespace
+    assert child.attribute("plain") == .Some("v2")
+    assert child.attribute_ns("urn:default", "plain") is .None
+    assert child.attribute_ns("urn:a", "k") == .Some("v1")
+    assert child.attribute("k") is .None
+
+    let item: Node = child.first_element_child() ?? child
+    assert item.tag_name() == ExpandedName.new(.Some("urn:a2"), "item")
+    assert item.attribute_ns("urn:a2", "k") == .Some("v3")
+    assert item.lookup_namespace_uri(.None) == .Some("urn:inner")
+
+    // Unbound default namespace via `xmlns=""`
+    let nested: Node = item.first_element_child() ?? item
+    assert nested.tag_name() == ExpandedName.new(.None, "nested")
+    assert nested.lookup_namespace_uri(.None) is .None
+    // Inherited prefix `a` still resolves to `urn:a2`
+    assert nested.lookup_namespace_uri(.Some("a")) == .Some("urn:a2")
+}
+
+test "Namespaces XML 1.0 error enforcement" {
+    assert parse_err("<e xmlns:xml='http://wrong'/>") is .Some(.InvalidXmlPrefixUri { .. })
+    assert parse_err("<e xmlns:p='http://www.w3.org/XML/1998/namespace'/>") is .Some(.UnexpectedXmlUri { .. })
+    assert parse_err("<e xmlns='http://www.w3.org/XML/1998/namespace'/>") is .Some(.UnexpectedXmlUri { .. })
+    assert parse_err("<e xmlns='http://www.w3.org/2000/xmlns/'/>") is .Some(.UnexpectedXmlnsUri { .. })
+    assert parse_err("<e xmlns:p='http://www.w3.org/2000/xmlns/'/>") is .Some(.UnexpectedXmlnsUri { .. })
+    assert parse_err("<xmlns:e/>") is .Some(.InvalidElementNamePrefix { .. })
+    assert parse_err("<e xmlns='urn:1' xmlns='urn:2'/>") is .Some(.DuplicatedNamespace { .. })
+    assert parse_err("<e xmlns:a='urn:1' xmlns:a='urn:2'/>") is .Some(.DuplicatedNamespace { .. })
+    assert parse_err("<p:e/>") is .Some(.UnknownNamespace { prefix: "p", .. })
+    assert parse_err("<e p:a='1'/>") is .Some(.UnknownNamespace { prefix: "p", .. })
+    // Duplicate expanded attribute name through two prefixes bound to same URI
+    assert parse_err("<e xmlns:n1='urn:x' xmlns:n2='urn:x' n1:a='1' n2:a='2'/>") is .Some(.DuplicatedAttribute { name: "a", .. })
+}
+
+test "CDATA, entities, numeric character references, and whitespace normalization" {
+    let src: str = "<p a=\"hello\t\nworld&#10;x\">A &amp; &lt;B&gt; &quot;&apos;<![CDATA[ <raw & \r\n text> ]]>&#65;&#x1F600;</p>"
+    let doc: Document = Document.parse(src)?
+    let p: Node = doc.root_element()
+    assert p.attribute("a") == .Some("hello  world\nx")
+    // Adjacent text + CDATA + numeric refs coalesce into a single Text node (matching roxmltree)
+    assert p.children().len() == 1u64
+    assert p.text() == .Some("A & <B> \"' <raw & \n text> A😀")
+
+    // Invalid references & non-XML chars rejected
+    assert parse_err("<p>&#0;</p>") is .Some(.NonXmlChar { scalar: 0u32, .. })
+    assert parse_err("<p>&#xD800;</p>") is .Some(.NonXmlChar { .. })
+    assert parse_err("<p>&#xFFFE;</p>") is .Some(.NonXmlChar { .. })
+    assert parse_err("<p>&#X41;</p>") is .Some(.MalformedEntityReference { .. })
+    assert parse_err("<p>&unknown;</p>") is .Some(.UnknownEntityReference { name: "unknown", .. })
+    assert parse_err("<p a='x<y'/>") is .Some(.InvalidAttributeValue { .. })
+}
+
+test "Strict XML 1.0 syntax checks and exact line/col error spans" {
+    // Mismatched close tag on line 3, col 5
+    let bad_close: str = "<root>\n  <a>\n    </b>\n</root>"
+    let err_close: Option<Error> = parse_err(bad_close)
+    assert err_close is .Some(.UnexpectedCloseTag { expected: "a", actual: "b", .. })
+    if err_close is .Some(e) {
+        let pos: TextPos = e.pos()
+        assert pos.line == 3u64 && pos.col == 5u64
+    }
+
+    // Comment containing `--` or ending with `--->`
+    assert parse_err("<!-- a -- b --><e/>") is .Some(.InvalidComment { .. })
+    assert parse_err("<!-- a ---><e/>") is .Some(.InvalidComment { .. })
+
+    // Literal `]]>` inside character data
+    assert parse_err("<e>hello ]]> world</e>") is .Some(.InvalidCharacterData { .. })
+
+    // PI without whitespace after target (matching latest roxmltree commit 0232b10)
+    assert parse_err("<?pi-data?><e/>") is .None
+    assert parse_err("<?pi data?><e/>") is .None
+    assert parse_err("<?pi\u{000B}data?><e/>") is .Some(.InvalidPi { .. })
+
+    // Second XML declaration forbidden
+    assert parse_err("<e><?xml version='1.0'?></e>") is .Some(.UnexpectedDeclaration { .. })
+
+    // Root validation
+    assert parse_err("   <!-- only comment -->  ") is .Some(.NoRootNode)
+    assert parse_err("<a/><b/>") is .Some(.MultipleRootNodes { .. })
+    assert parse_err("<a><b></b>") is .Some(.UnclosedRootNode { .. })
+}
+
+test "DTD gating, safe internal entities, and anti-DoS (billion laughs, depth, nodes, attrs)" {
+    let dtd_xml: str = """
+<!DOCTYPE doc [
+  <!ENTITY brand "Nerd Ofertas">
+  <!ENTITY item "<b>&brand;</b>">
+]>
+<doc>&item;</doc>
+"""
+    // Default rejects DTD
+    assert parse_err(dtd_xml) is .Some(.DtdDetected { .. })
+
+    // Allowed DTD expands internal entities including markup
+    let allow: ParsingOptions = ParsingOptions.default().with_allow_dtd(true)
+    let doc: Document = Document.parse_with_options(dtd_xml, allow)?
+    let b: Node = doc.root_element().first_element_child() ?? doc.root_element()
+    assert b.has_tag_name("b") && b.text() == .Some("Nerd Ofertas")
+
+    // Cyclic entity loop detected
+    let cycle: str = """
+<!DOCTYPE doc [
+  <!ENTITY a "&b;">
+  <!ENTITY b "&a;">
+]>
+<doc>&a;</doc>
+"""
+    assert parse_err_opts(cycle, allow) is .Some(.EntityReferenceLoop { .. })
+
+    // Classic Billion Laughs attack stopped cold!
+    let billion_laughs: str = """
+<!DOCTYPE lolz [
+  <!ENTITY lol "lol">
+  <!ENTITY lol1 "&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;">
+  <!ENTITY lol2 "&lol1;&lol1;&lol1;&lol1;&lol1;&lol1;&lol1;&lol1;&lol1;&lol1;">
+  <!ENTITY lol3 "&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;">
+  <!ENTITY lol4 "&lol3;&lol3;&lol3;&lol3;&lol3;&lol3;&lol3;&lol3;&lol3;&lol3;">
+]>
+<lolz>&lol4;</lolz>
+"""
+    let bl_err: Option<Error> = parse_err_opts(billion_laughs, allow)
+    assert bl_err is .Some(.EntityExpansionLimitReached { .. }) || bl_err is .Some(.EntityReferenceLoop { .. })
+
+    // Nesting depth limit
+    let deep: str = "<a><b><c><d/></c></b></a>"
+    let shallow_opts: ParsingOptions = ParsingOptions.default().with_max_depth(3u64)
+    assert parse_err_opts(deep, shallow_opts) is .Some(.DepthLimitReached { .. })
+
+    // Nodes limit
+    let low_nodes: ParsingOptions = ParsingOptions.default().with_nodes_limit(3u64)
+    assert parse_err_opts(deep, low_nodes) is .Some(.NodesLimitReached { .. })
+
+    // Attributes per element limit
+    let low_attrs: ParsingOptions = ParsingOptions.default().with_max_attributes_per_element(2u64)
+    assert parse_err_opts("<e a='1' b='2' c='3'/>", low_attrs) is .Some(.AttributesLimitReached { .. })
+}
+
+test "Document.parse_bytes integrates xml_encoding.encoding (ISO-8859-1 NF-e, UTF-16LE/BE, Shift_JIS)" {
+    // 1. Brazilian NF-e XML encoded in ISO-8859-1 (Windows-1252 bytes)
+    let nfe_text: str = """
+<?xml version="1.0" encoding="ISO-8859-1"?>
+<NFe xmlns="http://www.portalfiscal.inf.br/nfe">
+  <infNFe Id="NFe35261212345678000199550010000001231000001234" versao="4.00">
+    <emit><xNome>Comércio &amp; Soluções São Paulo Ltda</xNome></emit>
+    <det nItem="1"><prod><xProd>Café Torrado Especial — 500g</xProd><vProd>49.90</vProd></prod></det>
+  </infNFe>
+</NFe>
+"""
+    let iso_bytes: Vec<u8> = xml_encoding.encoding.WINDOWS_1252.encode(nfe_text).bytes
+    let doc_iso: Document = Document.parse_bytes(iso_bytes)?
+    assert doc_iso.encoding() == xml_encoding.encoding.WINDOWS_1252
+    assert doc_iso.declared_encoding() == .Some("ISO-8859-1")
+    assert doc_iso.root_element().has_tag_name_ns("http://www.portalfiscal.inf.br/nfe", "NFe")
+    assert doc_iso.root_element().descendant_text().contains("Café Torrado Especial — 500g")
+
+    // 2. UTF-16LE with BOM
+    let u16_xml: str = "<?xml version=\"1.0\" encoding=\"UTF-16\"?><msg>Ação 🦀</msg>"
+    let u16_payload: Vec<u8> = xml_encoding.encoding.UTF_16LE.encode(u16_xml).bytes
+    let u16_bom: Vec<u8> = [0xFFu8, 0xFEu8]
+    for b in u16_payload { u16_bom.push(b) }
+    let doc_u16le: Document = Document.parse_bytes(u16_bom)?
+    assert doc_u16le.encoding() == xml_encoding.encoding.UTF_16LE
+    assert doc_u16le.root_element().text() == .Some("Ação 🦀")
+
+    // 3. UTF-16BE without BOM (XML Appendix F autodetection)
+    let u16be_bytes: Vec<u8> = xml_encoding.encoding.UTF_16BE.encode(u16_xml).bytes
+    let doc_u16be: Document = Document.parse_bytes(u16be_bytes)?
+    assert doc_u16be.encoding() == xml_encoding.encoding.UTF_16BE
+    assert doc_u16be.root_element().text() == .Some("Ação 🦀")
+
+    // 4. Shift_JIS XML
+    let sjis_xml: str = "<?xml version=\"1.0\" encoding=\"Shift_JIS\"?><item>日本語テスト</item>"
+    let sjis_bytes: Vec<u8> = xml_encoding.encoding.SHIFT_JIS.encode(sjis_xml).bytes
+    let doc_sjis: Document = Document.parse_bytes(sjis_bytes)?
+    assert doc_sjis.encoding() == xml_encoding.encoding.SHIFT_JIS
+    assert doc_sjis.root_element().text() == .Some("日本語テスト")
+
+    // 5. Unsupported encoding fails cleanly
+    let bad_enc: [u8] = "<?xml version=\"1.0\" encoding=\"no-such-encoding\"?><a/>"
+    let err_enc: Option<Error> = try {
+        let _ = Document.parse_bytes(bad_enc)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    assert err_enc is .Some(.UnsupportedEncoding { label: "no-such-encoding", .. })
+
+    // 6. UTF-8 with BOM + Windows-1251 Cyrillic + GB18030 Chinese + EUC-KR Korean
+    let utf8_xml: Vec<u8> = [0xEFu8, 0xBBu8, 0xBFu8]
+    for b in xml_encoding.encoding.UTF_8.encode("<ok>Olá</ok>").bytes { utf8_xml.push(b) }
+    let doc_bom8: Document = Document.parse_bytes(utf8_xml)?
+    assert doc_bom8.encoding() == xml_encoding.encoding.UTF_8
+    assert doc_bom8.root_element().text() == .Some("Olá")
+
+    let cyr_xml: str = "<?xml version=\"1.0\" encoding=\"windows-1251\"?><city>Москва</city>"
+    let doc_cyr: Document = Document.parse_bytes(xml_encoding.encoding.WINDOWS_1251.encode(cyr_xml).bytes)?
+    assert doc_cyr.encoding() == xml_encoding.encoding.WINDOWS_1251
+    assert doc_cyr.root_element().text() == .Some("Москва")
+
+    let cn_xml: str = "<?xml version=\"1.0\" encoding=\"gb18030\"?><note>中文测试 🦀</note>"
+    let doc_cn: Document = Document.parse_bytes(xml_encoding.encoding.GB18030.encode(cn_xml).bytes)?
+    assert doc_cn.encoding() == xml_encoding.encoding.GB18030
+    assert doc_cn.root_element().text() == .Some("中文测试 🦀")
+}
+
+test "Mixed content tail(), valid xml:xml redeclaration, PI strictness, and CRLF TextPos" {
+    let mixed: Document = Document.parse("<p>Hello <b>world</b>!</p>")?
+    let p: Node = mixed.root_element()
+    let b: Node = p.first_element_child() ?? p
+    assert b.text() == .Some("world")
+    assert b.tail() == .Some("!")
+    assert p.descendant_text() == "Hello world!"
+    assert mixed.get_node(NodeId.new(9999u64)) is .None
+
+    // Re-declaring canonical xml URI once is legal; twice is duplicated
+    assert parse_err("<e xmlns:xml='http://www.w3.org/XML/1998/namespace'/>") is .None
+    assert parse_err("<e xmlns:xml='http://www.w3.org/XML/1998/namespace' xmlns:xml='http://www.w3.org/XML/1998/namespace'/>") is .Some(.DuplicatedNamespace { name: "xml", .. })
+
+    // PI without whitespace before non-delimiter data rejected; leading whitespace before <?xml rejected
+    assert parse_err("<?pi\"data\"?><e/>") is .Some(.InvalidPi { .. })
+    assert parse_err(" <?xml version='1.0'?><e/>") is .Some(.UnexpectedDeclaration { .. })
+
+    // CRLF + multi-byte UTF-8 before error reports exact 1-based line and scalar col
+    let crlf_err: Option<Error> = parse_err("<r>\r\n  <a/>Café</x>")
+    assert crlf_err is .Some(.UnexpectedCloseTag { expected: "r", actual: "x", .. })
+    if crlf_err is .Some(e) {
+        let pos: TextPos = e.pos()
+        assert pos.line == 2u64 && pos.col == 11u64
+    }
+}

@@ -1,0 +1,126 @@
+// Single-byte WHATWG decoders and encoders (all 28 single-byte encodings + x-user-defined).
+namespace xml_encoding.encoding
+
+/// Returns the 128-entry packed WHATWG table for a single-byte encoding, or `.None` if algorithmic.
+priv fn single_byte_table(enc: Encoding) -> Option<str> {
+    match enc {
+        .Windows1252 => .Some(SB_WINDOWS_1252),
+        .Windows1250 => .Some(SB_WINDOWS_1250),
+        .Windows1251 => .Some(SB_WINDOWS_1251),
+        .Windows1253 => .Some(SB_WINDOWS_1253),
+        .Windows1254 => .Some(SB_WINDOWS_1254),
+        .Windows1255 => .Some(SB_WINDOWS_1255),
+        .Windows1256 => .Some(SB_WINDOWS_1256),
+        .Windows1257 => .Some(SB_WINDOWS_1257),
+        .Windows1258 => .Some(SB_WINDOWS_1258),
+        .Windows874 => .Some(SB_WINDOWS_874),
+        .Iso8859_2 => .Some(SB_ISO_8859_2),
+        .Iso8859_3 => .Some(SB_ISO_8859_3),
+        .Iso8859_4 => .Some(SB_ISO_8859_4),
+        .Iso8859_5 => .Some(SB_ISO_8859_5),
+        .Iso8859_6 => .Some(SB_ISO_8859_6),
+        .Iso8859_7 => .Some(SB_ISO_8859_7),
+        .Iso8859_8 | .Iso8859_8I => .Some(SB_ISO_8859_8),
+        .Iso8859_10 => .Some(SB_ISO_8859_10),
+        .Iso8859_13 => .Some(SB_ISO_8859_13),
+        .Iso8859_14 => .Some(SB_ISO_8859_14),
+        .Iso8859_15 => .Some(SB_ISO_8859_15),
+        .Iso8859_16 => .Some(SB_ISO_8859_16),
+        .Koi8R => .Some(SB_KOI8_R),
+        .Koi8U => .Some(SB_KOI8_U),
+        .Macintosh => .Some(SB_MACINTOSH),
+        .XMacCyrillic => .Some(SB_X_MAC_CYRILLIC),
+        .Ibm866 => .Some(SB_IBM866),
+        _ => .None,
+    }
+}
+
+/// Decodes a chunk using a single-byte WHATWG encoding (`0x0000` entries map to `U+FFFD`).
+priv fn single_byte_decode_chunk(enc: Encoding, src: [u8], mut out: str) -> bool {
+    if enc is .XUserDefined {
+        for i in 0u64..src.len {
+            let b: u8 = src[i]
+            if b < 0x80u8 {
+                out.push_byte(b)
+            } else {
+                std.text.push_scalar(mut out, b.to_u32() + 0xF700u32)
+            }
+        }
+        return false
+    }
+    let .Some(tbl) = single_byte_table(enc) else { return false }
+    let had_errors: bool = false
+    for i in 0u64..src.len {
+        let b: u8 = src[i]
+        if b < 0x80u8 {
+            out.push_byte(b)
+        } else {
+            let cp: u16 = tbl_u16(tbl, (b - 0x80u8).to_u64())
+            if cp == 0u16 {
+                std.text.push_scalar(mut out, 0xFFFDu32)
+                had_errors = true
+            } else {
+                std.text.push_scalar(mut out, cp.to_u32())
+            }
+        }
+    }
+    had_errors
+}
+
+/// Maps one Unicode scalar to a single byte in `enc`, or `.None` if unmappable.
+priv fn single_byte_encode_scalar(enc: Encoding, cp: u32) -> Option<u8> {
+    if cp < 0x80u32 {
+        return .Some(cp.to_u8())
+    }
+    if enc is .XUserDefined {
+        if cp >= 0xF780u32 && cp <= 0xF7FFu32 {
+            return .Some((cp - 0xF700u32).to_u8())
+        }
+        return .None
+    }
+    if cp > 0xFFFFu32 {
+        return .None
+    }
+    let .Some(tbl) = single_byte_table(enc) else { return .None }
+    let target: u16 = cp.to_u16()
+    for idx in 0u64..128u64 {
+        if tbl_u16(tbl, idx) == target {
+            return .Some((idx + 0x80u64).to_u8())
+        }
+    }
+    .None
+}
+
+/// Writes an HTML numeric character reference `&#NNNN;` to `out`.
+priv fn push_html_ncr(mut out: std.bytes.Bytes, cp: u32) {
+    out.push_byte(38u8) // '&'
+    out.push_byte(35u8) // '#'
+    out.push_u64(cp.to_u64())
+    out.push_byte(59u8) // ';'
+}
+
+/// Encodes a string into a single-byte WHATWG encoding.
+/// When `html_fallback` is true, unmappable scalars emit `&#NNNN;`; otherwise `?` (`0x3F`).
+priv fn single_byte_encode(enc: Encoding, s: str, html_fallback: bool) -> EncodeResult {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    let had_unmappable: bool = false
+    for ch in s.chars() {
+        let cp: u32 = ch
+        match single_byte_encode_scalar(enc, cp) {
+            .Some(b) => out.push_byte(b),
+            .None => {
+                had_unmappable = true
+                if html_fallback {
+                    push_html_ncr(mut out, cp)
+                } else {
+                    out.push_byte(63u8) // '?'
+                }
+            },
+        }
+    }
+    EncodeResult {
+        bytes: std.bytes.Bytes.into_vec(move out),
+        encoding: enc,
+        had_unmappable,
+    }
+}

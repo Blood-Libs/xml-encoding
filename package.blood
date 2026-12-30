@@ -1,0 +1,9 @@
+/// `xml_encoding`: Pure Blood (`caps: []`, 0 `unsafe`) Web/ETL kit providing:
+/// - `xml_encoding.encoding`: WHATWG Encoding Standard decoders/encoders (streaming + one-shot, BOM sniffing, single-byte, UTF-8/16, CJK)
+/// - `xml_encoding.xml_dom`: Immutable XML 1.0 + Namespaces 1.0 arena DOM (`roxmltree`-inspired) + XPath 1.0 engine
+Package {
+    name: "xml_encoding"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

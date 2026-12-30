@@ -1,0 +1,392 @@
+// Unified streaming `Decoder` and one-shot `Encoding` decode/encode entrypoints.
+namespace xml_encoding.encoding
+
+@derive(Copy, Eq)
+priv enum BomPhase {
+    None,
+    Sniff,
+    RemoveUtf8,
+    RemoveUtf16Le,
+    RemoveUtf16Be,
+}
+
+@derive(Copy, Eq)
+priv enum DecoderVariant {
+    Utf8 { state: Utf8State },
+    Utf16 { state: Utf16State },
+    SingleByte { enc: Encoding },
+    Replacement { emitted: bool },
+    ShiftJis { state: LeadState },
+    EucJp { state: EucJpState },
+    Iso2022Jp { state: Iso2022JpState },
+    Gb18030 { state: Gb18030State },
+    Big5 { state: LeadState },
+    EucKr { state: LeadState },
+}
+
+priv fn variant_for(enc: Encoding) -> DecoderVariant {
+    match enc {
+        .Utf8 => .Utf8 { state: new_utf8_state() },
+        .Utf16Le => .Utf16 { state: new_utf16_state(false) },
+        .Utf16Be => .Utf16 { state: new_utf16_state(true) },
+        .Replacement => .Replacement { emitted: false },
+        .ShiftJis => .ShiftJis { state: new_lead_state() },
+        .EucJp => .EucJp { state: new_euc_jp_state() },
+        .Iso2022Jp => .Iso2022Jp { state: new_iso2022_jp_state() },
+        .Gbk | .Gb18030 => .Gb18030 { state: new_gb18030_state() },
+        .Big5 => .Big5 { state: new_lead_state() },
+        .EucKr => .EucKr { state: new_lead_state() },
+        _ => .SingleByte { enc },
+    }
+}
+
+/// Stateful streaming decoder preserving multi-byte and BOM state across arbitrary chunk splits.
+@derive(Copy)
+pub struct Decoder {
+    priv enc: Encoding,
+    priv variant: DecoderVariant,
+    priv bom_phase: BomPhase,
+    priv bom_buf: [u8; 3],
+    priv bom_len: u8,
+    priv had_errors_seen: bool,
+}
+
+/// Creates a streaming decoder with BOM sniffing (`EF BB BF`, `FF FE`, `FE FF` override the initial encoding).
+pub fn Encoding.new_decoder(enc: Encoding) -> Decoder {
+    Decoder {
+        enc,
+        variant: variant_for(enc),
+        bom_phase: .Sniff,
+        bom_buf: [0u8, 0u8, 0u8],
+        bom_len: 0u8,
+        had_errors_seen: false,
+    }
+}
+
+/// Creates a streaming decoder that strips a matching BOM for UTF-8/UTF-16LE/UTF-16BE without switching encodings.
+pub fn Encoding.new_decoder_with_bom_removal(enc: Encoding) -> Decoder {
+    let phase: BomPhase = match enc {
+        .Utf8 => .RemoveUtf8,
+        .Utf16Le => .RemoveUtf16Le,
+        .Utf16Be => .RemoveUtf16Be,
+        _ => .None,
+    }
+    Decoder {
+        enc,
+        variant: variant_for(enc),
+        bom_phase: phase,
+        bom_buf: [0u8, 0u8, 0u8],
+        bom_len: 0u8,
+        had_errors_seen: false,
+    }
+}
+
+/// Creates a streaming decoder that performs no BOM sniffing or stripping.
+pub fn Encoding.new_decoder_without_bom_handling(enc: Encoding) -> Decoder {
+    Decoder {
+        enc,
+        variant: variant_for(enc),
+        bom_phase: .None,
+        bom_buf: [0u8, 0u8, 0u8],
+        bom_len: 0u8,
+        had_errors_seen: false,
+    }
+}
+
+/// Returns the active encoding (which may have been updated by BOM sniffing).
+pub fn Decoder.encoding(d: Decoder) -> Encoding {
+    d.enc
+}
+
+/// Returns true if any malformed byte sequence has been encountered so far.
+pub fn Decoder.had_errors(d: Decoder) -> bool {
+    d.had_errors_seen
+}
+
+priv fn decode_variant_raw(v: DecoderVariant, src: [u8], is_last: bool, mut out: str) -> (DecoderVariant, bool) {
+    match v {
+        .Utf8 { state } => {
+            let st: Utf8State = state
+            let err: bool = utf8_decode_chunk(mut st, src, is_last, mut out)
+            (.Utf8 { state: st }, err)
+        },
+        .Utf16 { state } => {
+            let st: Utf16State = state
+            let err: bool = utf16_decode_chunk(mut st, src, is_last, mut out)
+            (.Utf16 { state: st }, err)
+        },
+        .SingleByte { enc } => {
+            let err: bool = single_byte_decode_chunk(enc, src, mut out)
+            (.SingleByte { enc }, err)
+        },
+        .Replacement { emitted } => {
+            if emitted || src.len == 0u64 {
+                (.Replacement { emitted }, false)
+            } else {
+                std.text.push_scalar(mut out, 0xFFFDu32)
+                (.Replacement { emitted: true }, true)
+            }
+        },
+        .ShiftJis { state } => {
+            let st: LeadState = state
+            let err: bool = shift_jis_decode_chunk(mut st, src, is_last, mut out)
+            (.ShiftJis { state: st }, err)
+        },
+        .EucJp { state } => {
+            let st: EucJpState = state
+            let err: bool = euc_jp_decode_chunk(mut st, src, is_last, mut out)
+            (.EucJp { state: st }, err)
+        },
+        .Iso2022Jp { state } => {
+            let st: Iso2022JpState = state
+            let err: bool = iso2022_jp_decode_chunk(mut st, src, is_last, mut out)
+            (.Iso2022Jp { state: st }, err)
+        },
+        .Gb18030 { state } => {
+            let st: Gb18030State = state
+            let err: bool = gb18030_decode_chunk(mut st, src, is_last, mut out)
+            (.Gb18030 { state: st }, err)
+        },
+        .Big5 { state } => {
+            let st: LeadState = state
+            let err: bool = big5_decode_chunk(mut st, src, is_last, mut out)
+            (.Big5 { state: st }, err)
+        },
+        .EucKr { state } => {
+            let st: LeadState = state
+            let err: bool = euc_kr_decode_chunk(mut st, src, is_last, mut out)
+            (.EucKr { state: st }, err)
+        },
+    }
+}
+
+priv fn feed_variant(mut d: Decoder, src: [u8], is_last: bool, mut out: str) -> bool {
+    let (next_v, err) = decode_variant_raw(d.variant, src, is_last, mut out)
+    d.variant = next_v
+    if err {
+        d.had_errors_seen = true
+    }
+    err
+}
+
+/// Decodes a chunk of bytes into `out`. Pass `is_last = true` on the final chunk to flush incomplete sequences.
+/// Returns `true` if any malformed bytes were replaced with `U+FFFD` during this call.
+pub fn Decoder.decode_chunk(mut d: Decoder, src: [u8], is_last: bool, mut out: str) -> bool {
+    if d.bom_phase is .None {
+        return feed_variant(mut d, src, is_last, mut out)
+    }
+    let err_here: bool = false
+    let pos: u64 = 0u64
+    let n: u64 = src.len
+    while !(d.bom_phase is .None) && pos < n {
+        let b: u8 = src[pos]
+        pos += 1u64
+        d.bom_buf[d.bom_len.to_u64()] = b
+        d.bom_len += 1u8
+        let blen: u8 = d.bom_len
+        match d.bom_phase {
+            .Sniff => {
+                if blen == 1u8 {
+                    if b != 0xEFu8 && b != 0xFFu8 && b != 0xFEu8 {
+                        d.bom_phase = .None
+                        let tmp: [u8; 3] = d.bom_buf
+                        d.bom_len = 0u8
+                        if feed_variant(mut d, tmp[0u64..1u64], false, mut out) { err_here = true }
+                    }
+                } else if blen == 2u8 {
+                    let b0: u8 = d.bom_buf[0u64]
+                    if b0 == 0xFFu8 && b == 0xFEu8 {
+                        d.enc = .Utf16Le
+                        d.variant = variant_for(.Utf16Le)
+                        d.bom_phase = .None
+                        d.bom_len = 0u8
+                    } else if b0 == 0xFEu8 && b == 0xFFu8 {
+                        d.enc = .Utf16Be
+                        d.variant = variant_for(.Utf16Be)
+                        d.bom_phase = .None
+                        d.bom_len = 0u8
+                    } else if b0 == 0xEFu8 && b == 0xBBu8 {
+                        // Need 3rd byte
+                    } else {
+                        d.bom_phase = .None
+                        let tmp: [u8; 3] = d.bom_buf
+                        d.bom_len = 0u8
+                        if feed_variant(mut d, tmp[0u64..2u64], false, mut out) { err_here = true }
+                    }
+                } else {
+                    d.bom_phase = .None
+                    if d.bom_buf[0u64] == 0xEFu8 && d.bom_buf[1u64] == 0xBBu8 && b == 0xBFu8 {
+                        d.enc = .Utf8
+                        d.variant = variant_for(.Utf8)
+                        d.bom_len = 0u8
+                    } else {
+                        let tmp: [u8; 3] = d.bom_buf
+                        d.bom_len = 0u8
+                        if feed_variant(mut d, tmp[0u64..3u64], false, mut out) { err_here = true }
+                    }
+                }
+            },
+            .RemoveUtf8 => {
+                if (blen == 1u8 && b != 0xEFu8) || (blen == 2u8 && b != 0xBBu8) {
+                    d.bom_phase = .None
+                    let tmp: [u8; 3] = d.bom_buf
+                    d.bom_len = 0u8
+                    if feed_variant(mut d, tmp[0u64..blen.to_u64()], false, mut out) { err_here = true }
+                } else if blen == 3u8 {
+                    d.bom_phase = .None
+                    if b == 0xBFu8 {
+                        d.bom_len = 0u8
+                    } else {
+                        let tmp: [u8; 3] = d.bom_buf
+                        d.bom_len = 0u8
+                        if feed_variant(mut d, tmp[0u64..3u64], false, mut out) { err_here = true }
+                    }
+                }
+            },
+            .RemoveUtf16Le => {
+                if blen == 1u8 && b != 0xFFu8 {
+                    d.bom_phase = .None
+                    let tmp: [u8; 3] = d.bom_buf
+                    d.bom_len = 0u8
+                    if feed_variant(mut d, tmp[0u64..1u64], false, mut out) { err_here = true }
+                } else if blen == 2u8 {
+                    d.bom_phase = .None
+                    if b == 0xFEu8 {
+                        d.bom_len = 0u8
+                    } else {
+                        let tmp: [u8; 3] = d.bom_buf
+                        d.bom_len = 0u8
+                        if feed_variant(mut d, tmp[0u64..2u64], false, mut out) { err_here = true }
+                    }
+                }
+            },
+            .RemoveUtf16Be => {
+                if blen == 1u8 && b != 0xFEu8 {
+                    d.bom_phase = .None
+                    let tmp: [u8; 3] = d.bom_buf
+                    d.bom_len = 0u8
+                    if feed_variant(mut d, tmp[0u64..1u64], false, mut out) { err_here = true }
+                } else if blen == 2u8 {
+                    d.bom_phase = .None
+                    if b == 0xFFu8 {
+                        d.bom_len = 0u8
+                    } else {
+                        let tmp: [u8; 3] = d.bom_buf
+                        d.bom_len = 0u8
+                        if feed_variant(mut d, tmp[0u64..2u64], false, mut out) { err_here = true }
+                    }
+                }
+            },
+            .None => (),
+        }
+    }
+    if !(d.bom_phase is .None) {
+        if is_last {
+            d.bom_phase = .None
+            let blen: u64 = d.bom_len.to_u64()
+            let tmp: [u8; 3] = d.bom_buf
+            d.bom_len = 0u8
+            if feed_variant(mut d, tmp[0u64..blen], true, mut out) { err_here = true }
+        }
+        return err_here
+    }
+    if pos < n || is_last {
+        if feed_variant(mut d, src[pos..n], is_last, mut out) { err_here = true }
+    }
+    err_here
+}
+
+/// Decodes `bytes` in one shot with BOM sniffing (WHATWG `decode` algorithm).
+pub fn Encoding.decode(enc: Encoding, bytes: [u8]) -> DecodeResult {
+    let dec: Decoder = enc.new_decoder()
+    let out: str = std.text.with_capacity(bytes.len)
+    let err: bool = dec.decode_chunk(bytes, true, mut out)
+    DecodeResult {
+        text: out,
+        encoding: dec.encoding(),
+        had_errors: err,
+    }
+}
+
+/// Decodes `bytes` in one shot, removing a BOM only if it matches `enc` (`UTF-8`/`UTF-16LE`/`UTF-16BE`).
+pub fn Encoding.decode_with_bom_removal(enc: Encoding, bytes: [u8]) -> DecodeResult {
+    let dec: Decoder = enc.new_decoder_with_bom_removal()
+    let out: str = std.text.with_capacity(bytes.len)
+    let err: bool = dec.decode_chunk(bytes, true, mut out)
+    DecodeResult {
+        text: out,
+        encoding: enc,
+        had_errors: err,
+    }
+}
+
+/// Decodes `bytes` in one shot without any BOM sniffing or stripping.
+pub fn Encoding.decode_without_bom_handling(enc: Encoding, bytes: [u8]) -> DecodeResult {
+    let dec: Decoder = enc.new_decoder_without_bom_handling()
+    let out: str = std.text.with_capacity(bytes.len)
+    let err: bool = dec.decode_chunk(bytes, true, mut out)
+    DecodeResult {
+        text: out,
+        encoding: enc,
+        had_errors: err,
+    }
+}
+
+/// Encodes `text` using `enc`. Unmappable scalars are replaced with `?` (`0x3F`) and `had_unmappable` is set to `true`.
+pub fn Encoding.encode(enc: Encoding, text: str) -> EncodeResult {
+    encode_internal(enc, text, false)
+}
+
+/// Encodes `text` using `enc` with WHATWG HTML numeric character reference (`&#NNNN;`) fallback for unmappable scalars.
+pub fn Encoding.encode_html(enc: Encoding, text: str) -> EncodeResult {
+    encode_internal(enc, text, true)
+}
+
+priv fn encode_internal(enc: Encoding, text: str, html_fallback: bool) -> EncodeResult {
+    match enc {
+        .Utf8 | .Replacement => EncodeResult {
+            bytes: utf8_encode(text),
+            encoding: .Utf8,
+            had_unmappable: false,
+        },
+        .Utf16Le => EncodeResult {
+            bytes: utf16_encode(text, false),
+            encoding: .Utf16Le,
+            had_unmappable: false,
+        },
+        .Utf16Be => EncodeResult {
+            bytes: utf16_encode(text, true),
+            encoding: .Utf16Be,
+            had_unmappable: false,
+        },
+        .ShiftJis => shift_jis_encode(text, html_fallback),
+        .EucJp => euc_jp_encode(text, html_fallback),
+        .Iso2022Jp => iso2022_jp_encode(text, html_fallback),
+        .Gbk => gb18030_encode(text, false, html_fallback),
+        .Gb18030 => gb18030_encode(text, true, html_fallback),
+        .Big5 => big5_encode(text, html_fallback),
+        .EucKr => euc_kr_encode(text, html_fallback),
+        _ => single_byte_encode(enc, text, html_fallback),
+    }
+}
+
+/// Strict encoder: fails with `UnmappableError` on the first scalar that cannot be represented in `enc`.
+pub fn Encoding.encode_strict(enc: Encoding, text: str) -> Vec<u8> fails { UnmappableError } {
+    if enc is .Utf8 | .Replacement | .Utf16Le | .Utf16Be {
+        return enc.encode(text).bytes
+    }
+    let off: u64 = 0u64
+    let n: u64 = text.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    while off < n {
+        let d: std.text.Decoded = std.text.decode_char(text, off)
+        let piece: str = text[off..off + d.len].clone()
+        let res: EncodeResult = encode_internal(enc, piece, false)
+        if res.had_unmappable {
+            fail UnmappableError { scalar: d.c, byte_offset: off }
+        }
+        out.push_bytes(res.bytes)
+        off += d.len
+    }
+    std.bytes.Bytes.into_vec(move out)
+}

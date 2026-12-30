@@ -1,0 +1,658 @@
+// XPath 1.0 lexer and recursive-descent parser (full operator precedence, axes, predicates, functions).
+namespace xml_encoding.xml_dom
+
+priv enum XpTokKind {
+    Slash,        // /
+    SlashSlash,   // //
+    Dot,          // .
+    DotDot,       // ..
+    At,           // @
+    ColonColon,   // ::
+    LParen,       // (
+    RParen,       // )
+    LBracket,     // [
+    RBracket,     // ]
+    Comma,        // ,
+    Pipe,         // |
+    Plus,         // +
+    Minus,        // -
+    Star,         // * (name test OR multiply depending on context)
+    Eq,           // =
+    Ne,           // !=
+    Lt,           // <
+    Le,           // <=
+    Gt,           // >
+    Ge,           // >=
+    OpAnd,        // and
+    OpOr,         // or
+    OpDiv,        // div
+    OpMod,        // mod
+    StrLit { value: str },
+    NumLit { value: f64 },
+    Name { value: str },
+    QName { prefix: str, local: str },
+    PrefixStar { prefix: str }, // ns:*
+    StarLocal { local: str },   // *:local
+    Eof,
+}
+
+priv struct XpTok {
+    priv kind: XpTokKind,
+    priv offset: u64,
+}
+
+priv fn is_xp_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn is_xp_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_xp_name_start(cp: u32) -> bool {
+    is_xml_name_start_char(cp, false)
+}
+
+priv fn is_xp_name_char(cp: u32) -> bool {
+    is_xml_name_char(cp, false)
+}
+
+/// Per XPath 1.0 §3.7: decides whether the previous token puts the lexer in operator position.
+priv fn prev_expects_operator(tokens: Vec<XpTok>) -> bool {
+    if tokens.is_empty() {
+        return false
+    }
+    match tokens[tokens.len() - 1u64].kind {
+        .RParen | .RBracket | .Dot | .DotDot | .StrLit { .. } | .NumLit { .. }
+        | .Name { .. } | .QName { .. } | .PrefixStar { .. } | .StarLocal { .. }
+        | .Star => true,
+        _ => false,
+    }
+}
+
+priv fn lex_xpath(src: str) -> Vec<XpTok> fails { XPathError } {
+    let tokens: Vec<XpTok> = []
+    let i: u64 = 0u64
+    let n: u64 = src.len()
+    while i < n {
+        let b: u8 = src.byte(i)
+        if is_xp_ws(b) {
+            i += 1u64
+        } else if b == 47u8 { // '/'
+            if i + 1u64 < n && src.byte(i + 1u64) == 47u8 {
+                tokens.push(XpTok { kind: .SlashSlash, offset: i })
+                i += 2u64
+            } else {
+                tokens.push(XpTok { kind: .Slash, offset: i })
+                i += 1u64
+            }
+        } else if b == 46u8 { // '.' or '..' or '.5'
+            if i + 1u64 < n && src.byte(i + 1u64) == 46u8 {
+                tokens.push(XpTok { kind: .DotDot, offset: i })
+                i += 2u64
+            } else if i + 1u64 < n && is_xp_digit(src.byte(i + 1u64)) {
+                let start: u64 = i
+                i += 1u64
+                while i < n && is_xp_digit(src.byte(i)) { i += 1u64 }
+                let num_s: str = src[start..i].clone()
+                let val: f64 = std.num.parse_f64(num_s) catch {
+                    _ => fail XPathError.new("invalid number literal", start),
+                }
+                tokens.push(XpTok { kind: .NumLit { value: val }, offset: start })
+            } else {
+                tokens.push(XpTok { kind: .Dot, offset: i })
+                i += 1u64
+            }
+        } else if b == 64u8 { // '@'
+            tokens.push(XpTok { kind: .At, offset: i })
+            i += 1u64
+        } else if b == 58u8 { // '::'
+            if i + 1u64 < n && src.byte(i + 1u64) == 58u8 {
+                tokens.push(XpTok { kind: .ColonColon, offset: i })
+                i += 2u64
+            } else {
+                fail XPathError.new("unexpected ':' in XPath", i)
+            }
+        } else if b == 40u8 { // '('
+            tokens.push(XpTok { kind: .LParen, offset: i })
+            i += 1u64
+        } else if b == 41u8 { // ')'
+            tokens.push(XpTok { kind: .RParen, offset: i })
+            i += 1u64
+        } else if b == 91u8 { // '['
+            tokens.push(XpTok { kind: .LBracket, offset: i })
+            i += 1u64
+        } else if b == 93u8 { // ']'
+            tokens.push(XpTok { kind: .RBracket, offset: i })
+            i += 1u64
+        } else if b == 44u8 { // ','
+            tokens.push(XpTok { kind: .Comma, offset: i })
+            i += 1u64
+        } else if b == 124u8 { // '|'
+            tokens.push(XpTok { kind: .Pipe, offset: i })
+            i += 1u64
+        } else if b == 43u8 { // '+'
+            tokens.push(XpTok { kind: .Plus, offset: i })
+            i += 1u64
+        } else if b == 45u8 { // '-'
+            tokens.push(XpTok { kind: .Minus, offset: i })
+            i += 1u64
+        } else if b == 42u8 { // '*' or '*:local'
+            if !prev_expects_operator(tokens) && i + 1u64 < n && src.byte(i + 1u64) == 58u8 && !(i + 2u64 < n && src.byte(i + 2u64) == 58u8) {
+                let start: u64 = i
+                let j: u64 = i + 2u64
+                if j >= n {
+                    fail XPathError.new("expected local name after '*:'", j)
+                }
+                let d0: std.text.Decoded = std.text.decode_char(src, j)
+                if !is_xp_name_start(d0.c) {
+                    fail XPathError.new("invalid local name after '*:'", j)
+                }
+                let k: u64 = j + d0.len
+                while k < n {
+                    let dk: std.text.Decoded = std.text.decode_char(src, k)
+                    if is_xp_name_char(dk.c) { k += dk.len } else { break }
+                }
+                tokens.push(XpTok { kind: .StarLocal { local: src[j..k].clone() }, offset: start })
+                i = k
+            } else {
+                tokens.push(XpTok { kind: .Star, offset: i })
+                i += 1u64
+            }
+        } else if b == 61u8 { // '='
+            tokens.push(XpTok { kind: .Eq, offset: i })
+            i += 1u64
+        } else if b == 33u8 { // '!='
+            if i + 1u64 < n && src.byte(i + 1u64) == 61u8 {
+                tokens.push(XpTok { kind: .Ne, offset: i })
+                i += 2u64
+            } else {
+                fail XPathError.new("unexpected '!' (use '!=' or 'not(...)')", i)
+            }
+        } else if b == 60u8 { // '<' or '<='
+            if i + 1u64 < n && src.byte(i + 1u64) == 61u8 {
+                tokens.push(XpTok { kind: .Le, offset: i })
+                i += 2u64
+            } else {
+                tokens.push(XpTok { kind: .Lt, offset: i })
+                i += 1u64
+            }
+        } else if b == 62u8 { // '>' or '>='
+            if i + 1u64 < n && src.byte(i + 1u64) == 61u8 {
+                tokens.push(XpTok { kind: .Ge, offset: i })
+                i += 2u64
+            } else {
+                tokens.push(XpTok { kind: .Gt, offset: i })
+                i += 1u64
+            }
+        } else if b == 34u8 || b == 39u8 { // string literal
+            let start: u64 = i
+            let q: u8 = b
+            i += 1u64
+            let body_start: u64 = i
+            while i < n && src.byte(i) != q { i += 1u64 }
+            if i >= n {
+                fail XPathError.new("unterminated string literal in XPath", start)
+            }
+            tokens.push(XpTok { kind: .StrLit { value: src[body_start..i].clone() }, offset: start })
+            i += 1u64
+        } else if is_xp_digit(b) {
+            let start: u64 = i
+            while i < n && is_xp_digit(src.byte(i)) { i += 1u64 }
+            if i < n && src.byte(i) == 46u8 {
+                i += 1u64
+                while i < n && is_xp_digit(src.byte(i)) { i += 1u64 }
+            }
+            let num_s: str = src[start..i].clone()
+            let val: f64 = std.num.parse_f64(num_s) catch {
+                _ => fail XPathError.new("invalid number literal", start),
+            }
+            tokens.push(XpTok { kind: .NumLit { value: val }, offset: start })
+        } else {
+            let d0: std.text.Decoded = std.text.decode_char(src, i)
+            if !is_xp_name_start(d0.c) {
+                fail XPathError.new("unexpected character in XPath", i)
+            }
+            let start: u64 = i
+            let k: u64 = i + d0.len
+            while k < n {
+                let dk: std.text.Decoded = std.text.decode_char(src, k)
+                if is_xp_name_char(dk.c) { k += dk.len } else { break }
+            }
+            let word: str = src[start..k].clone()
+            let expect_op: bool = prev_expects_operator(tokens)
+            if expect_op && word == "and" {
+                tokens.push(XpTok { kind: .OpAnd, offset: start })
+                i = k
+            } else if expect_op && word == "or" {
+                tokens.push(XpTok { kind: .OpOr, offset: start })
+                i = k
+            } else if expect_op && word == "div" {
+                tokens.push(XpTok { kind: .OpDiv, offset: start })
+                i = k
+            } else if expect_op && word == "mod" {
+                tokens.push(XpTok { kind: .OpMod, offset: start })
+                i = k
+            } else if k < n && src.byte(k) == 58u8 && !(k + 1u64 < n && src.byte(k + 1u64) == 58u8) {
+                // Qualified name `prefix:local` or `prefix:*`
+                let after_colon: u64 = k + 1u64
+                if after_colon < n && src.byte(after_colon) == 42u8 {
+                    tokens.push(XpTok { kind: .PrefixStar { prefix: word }, offset: start })
+                    i = after_colon + 1u64
+                } else if after_colon < n {
+                    let ld0: std.text.Decoded = std.text.decode_char(src, after_colon)
+                    if !is_xp_name_start(ld0.c) {
+                        fail XPathError.new("invalid local name after ':'", after_colon)
+                    }
+                    let lk: u64 = after_colon + ld0.len
+                    while lk < n {
+                        let ldk: std.text.Decoded = std.text.decode_char(src, lk)
+                        if is_xp_name_char(ldk.c) { lk += ldk.len } else { break }
+                    }
+                    tokens.push(XpTok { kind: .QName { prefix: word, local: src[after_colon..lk].clone() }, offset: start })
+                    i = lk
+                } else {
+                    fail XPathError.new("trailing ':' in XPath name", k)
+                }
+            } else {
+                tokens.push(XpTok { kind: .Name { value: word }, offset: start })
+                i = k
+            }
+        }
+    }
+    tokens.push(XpTok { kind: .Eof, offset: n })
+    tokens
+}
+
+priv struct XpParser {
+    priv tokens: Vec<XpTok>,
+    priv pos: u64,
+}
+
+priv fn XpParser.peek_offset(p: XpParser) -> u64 {
+    p.tokens[p.pos].offset
+}
+
+priv fn XpParser.advance(mut p: XpParser) {
+    if p.pos + 1u64 < p.tokens.len() {
+        p.pos += 1u64
+    }
+}
+
+priv fn XpParser.is_eof(p: XpParser) -> bool {
+    p.tokens[p.pos].kind is .Eof
+}
+
+priv fn parse_xpath_expr(src: str) -> XPathExpr fails { XPathError } {
+    let tokens: Vec<XpTok> = lex_xpath(src)?
+    let p: XpParser = XpParser { tokens, pos: 0u64 }
+    let expr: XPathExpr = parse_or(mut p)?
+    if !p.is_eof() {
+        fail XPathError.new("unexpected trailing token in XPath", p.peek_offset())
+    }
+    expr
+}
+
+priv fn parse_or(mut p: XpParser) -> XPathExpr fails { XPathError } {
+    let left: XPathExpr = parse_and(mut p)?
+    while p.tokens[p.pos].kind is .OpOr {
+        p.advance()
+        let right: XPathExpr = parse_and(mut p)?
+        left = .Binary { op: .Or, left: Box.new(move left), right: Box.new(move right) }
+    }
+    left
+}
+
+priv fn parse_and(mut p: XpParser) -> XPathExpr fails { XPathError } {
+    let left: XPathExpr = parse_equality(mut p)?
+    while p.tokens[p.pos].kind is .OpAnd {
+        p.advance()
+        let right: XPathExpr = parse_equality(mut p)?
+        left = .Binary { op: .And, left: Box.new(move left), right: Box.new(move right) }
+    }
+    left
+}
+
+priv fn parse_equality(mut p: XpParser) -> XPathExpr fails { XPathError } {
+    let left: XPathExpr = parse_relational(mut p)?
+    loop {
+        let op_opt: Option<BinOp> = match p.tokens[p.pos].kind {
+            .Eq => .Some(.Eq),
+            .Ne => .Some(.Ne),
+            _ => .None,
+        }
+        let .Some(op) = op_opt else { break }
+        p.advance()
+        let right: XPathExpr = parse_relational(mut p)?
+        left = .Binary { op, left: Box.new(move left), right: Box.new(move right) }
+    }
+    left
+}
+
+priv fn parse_relational(mut p: XpParser) -> XPathExpr fails { XPathError } {
+    let left: XPathExpr = parse_additive(mut p)?
+    loop {
+        let op_opt: Option<BinOp> = match p.tokens[p.pos].kind {
+            .Lt => .Some(.Lt),
+            .Le => .Some(.Le),
+            .Gt => .Some(.Gt),
+            .Ge => .Some(.Ge),
+            _ => .None,
+        }
+        let .Some(op) = op_opt else { break }
+        p.advance()
+        let right: XPathExpr = parse_additive(mut p)?
+        left = .Binary { op, left: Box.new(move left), right: Box.new(move right) }
+    }
+    left
+}
+
+priv fn parse_additive(mut p: XpParser) -> XPathExpr fails { XPathError } {
+    let left: XPathExpr = parse_multiplicative(mut p)?
+    loop {
+        let op_opt: Option<BinOp> = match p.tokens[p.pos].kind {
+            .Plus => .Some(.Add),
+            .Minus => .Some(.Sub),
+            _ => .None,
+        }
+        let .Some(op) = op_opt else { break }
+        p.advance()
+        let right: XPathExpr = parse_multiplicative(mut p)?
+        left = .Binary { op, left: Box.new(move left), right: Box.new(move right) }
+    }
+    left
+}
+
+priv fn parse_multiplicative(mut p: XpParser) -> XPathExpr fails { XPathError } {
+    let left: XPathExpr = parse_unary(mut p)?
+    loop {
+        let op_opt: Option<BinOp> = match p.tokens[p.pos].kind {
+            .Star => .Some(.Mul),
+            .OpDiv => .Some(.Div),
+            .OpMod => .Some(.Mod),
+            _ => .None,
+        }
+        let .Some(op) = op_opt else { break }
+        p.advance()
+        let right: XPathExpr = parse_unary(mut p)?
+        left = .Binary { op, left: Box.new(move left), right: Box.new(move right) }
+    }
+    left
+}
+
+priv fn parse_unary(mut p: XpParser) -> XPathExpr fails { XPathError } {
+    if p.tokens[p.pos].kind is .Minus {
+        p.advance()
+        let inner: XPathExpr = parse_unary(mut p)?
+        return .Neg { expr: Box.new(move inner) }
+    }
+    parse_union(mut p)?
+}
+
+priv fn parse_union(mut p: XpParser) -> XPathExpr fails { XPathError } {
+    let left: XPathExpr = parse_path_or_filter(mut p)?
+    while p.tokens[p.pos].kind is .Pipe {
+        p.advance()
+        let right: XPathExpr = parse_path_or_filter(mut p)?
+        left = .Binary { op: .Union, left: Box.new(move left), right: Box.new(move right) }
+    }
+    left
+}
+
+priv fn is_node_type_name(name: str) -> bool {
+    name == "text" || name == "node" || name == "comment" || name == "processing-instruction"
+}
+
+priv fn is_step_start(p: XpParser) -> bool {
+    match p.tokens[p.pos].kind {
+        .Dot | .DotDot | .At | .Star | .QName { .. } | .PrefixStar { .. } | .StarLocal { .. } => true,
+        .Name { value } => {
+            // If followed by `(` and NOT a node type test, it's a function call (primary), not a step.
+            if p.pos + 1u64 < p.tokens.len() && p.tokens[p.pos + 1u64].kind is .LParen {
+                is_node_type_name(value)
+            } else {
+                true
+            }
+        },
+        _ => false,
+    }
+}
+
+priv fn parse_path_or_filter(mut p: XpParser) -> XPathExpr fails { XPathError } {
+    if p.tokens[p.pos].kind is .Slash {
+        p.advance()
+        let steps: Vec<Step> = []
+        if is_step_start(p) {
+            parse_relative_steps(mut p, mut steps)?
+        }
+        return .Path { absolute: true, steps }
+    }
+    if p.tokens[p.pos].kind is .SlashSlash {
+        p.advance()
+        let steps: Vec<Step> = [Step { axis: .DescendantOrSelf, node_test: .Node, predicates: [] }]
+        parse_relative_steps(mut p, mut steps)?
+        return .Path { absolute: true, steps }
+    }
+    if is_step_start(p) {
+        let steps: Vec<Step> = []
+        parse_relative_steps(mut p, mut steps)?
+        return .Path { absolute: false, steps }
+    }
+    // Primary expression + optional predicates + optional `/steps` or `//steps`
+    let base: XPathExpr = parse_primary(mut p)?
+    let preds: Vec<XPathExpr> = parse_predicates(mut p)?
+    let tail: Vec<Step> = []
+    if p.tokens[p.pos].kind is .Slash {
+        p.advance()
+        parse_relative_steps(mut p, mut tail)?
+    } else if p.tokens[p.pos].kind is .SlashSlash {
+        p.advance()
+        tail.push(Step { axis: .DescendantOrSelf, node_test: .Node, predicates: [] })
+        parse_relative_steps(mut p, mut tail)?
+    }
+    if preds.is_empty() && tail.is_empty() {
+        base
+    } else {
+        .Filter { base: Box.new(move base), predicates: preds, tail_steps: tail }
+    }
+}
+
+priv fn parse_primary(mut p: XpParser) -> XPathExpr fails { XPathError } {
+    let off: u64 = p.peek_offset()
+    match p.tokens[p.pos].kind {
+        .LParen => {
+            p.advance()
+            let inner: XPathExpr = parse_or(mut p)?
+            if !(p.tokens[p.pos].kind is .RParen) {
+                fail XPathError.new("expected ')' in XPath", p.peek_offset())
+            }
+            p.advance()
+            inner
+        },
+        .StrLit { value } => {
+            let s: str = value.clone()
+            p.advance()
+            .LiteralStr { value: s }
+        },
+        .NumLit { value } => {
+            let n: f64 = value
+            p.advance()
+            .LiteralNum { value: n }
+        },
+        .Name { value } => {
+            let fname: str = value.clone()
+            p.advance()
+            if !(p.tokens[p.pos].kind is .LParen) {
+                fail XPathError.new("expected '(' for function call", p.peek_offset())
+            }
+            p.advance()
+            let args: Vec<XPathExpr> = []
+            if !(p.tokens[p.pos].kind is .RParen) {
+                loop {
+                    let arg: XPathExpr = parse_or(mut p)?
+                    args.push(move arg)
+                    if p.tokens[p.pos].kind is .Comma {
+                        p.advance()
+                    } else {
+                        break
+                    }
+                }
+            }
+            if !(p.tokens[p.pos].kind is .RParen) {
+                fail XPathError.new("expected ')' closing function call", p.peek_offset())
+            }
+            p.advance()
+            .FuncCall { name: fname, args }
+        },
+        _ => fail XPathError.new("unexpected token in XPath expression", off),
+    }
+}
+
+priv fn parse_relative_steps(mut p: XpParser, mut steps: Vec<Step>) fails { XPathError } {
+    let first: Step = parse_step(mut p)?
+    steps.push(move first)
+    loop {
+        if p.tokens[p.pos].kind is .Slash {
+            p.advance()
+            let next: Step = parse_step(mut p)?
+            steps.push(move next)
+        } else if p.tokens[p.pos].kind is .SlashSlash {
+            p.advance()
+            steps.push(Step { axis: .DescendantOrSelf, node_test: .Node, predicates: [] })
+            let next: Step = parse_step(mut p)?
+            steps.push(move next)
+        } else {
+            break
+        }
+    }
+}
+
+priv fn parse_axis_name(name: str, off: u64) -> Axis fails { XPathError } {
+    match name {
+        "child" => .Child,
+        "descendant" => .Descendant,
+        "descendant-or-self" => .DescendantOrSelf,
+        "parent" => .Parent,
+        "ancestor" => .Ancestor,
+        "ancestor-or-self" => .AncestorOrSelf,
+        "following-sibling" => .FollowingSibling,
+        "preceding-sibling" => .PrecedingSibling,
+        "self" => .SelfAxis,
+        "attribute" => .Attribute,
+        _ => fail XPathError.new("unsupported XPath axis '$name'", off),
+    }
+}
+
+priv fn parse_step(mut p: XpParser) -> Step fails { XPathError } {
+    if p.tokens[p.pos].kind is .Dot {
+        p.advance()
+        let preds: Vec<XPathExpr> = parse_predicates(mut p)?
+        return Step { axis: .SelfAxis, node_test: .Node, predicates: preds }
+    }
+    if p.tokens[p.pos].kind is .DotDot {
+        p.advance()
+        let preds: Vec<XPathExpr> = parse_predicates(mut p)?
+        return Step { axis: .Parent, node_test: .Node, predicates: preds }
+    }
+    let axis: Axis = .Child
+    if p.tokens[p.pos].kind is .At {
+        axis = .Attribute
+        p.advance()
+    } else if p.tokens[p.pos].kind is .Name { value } {
+        if p.pos + 1u64 < p.tokens.len() && p.tokens[p.pos + 1u64].kind is .ColonColon {
+            let axis_off: u64 = p.peek_offset()
+            let axis_name: str = value.clone()
+            p.advance()
+            p.advance()
+            axis = parse_axis_name(axis_name, axis_off)?
+        }
+    }
+    let node_test: NodeTest = parse_node_test(mut p)?
+    let predicates: Vec<XPathExpr> = parse_predicates(mut p)?
+    Step { axis, node_test, predicates }
+}
+
+priv fn parse_node_test(mut p: XpParser) -> NodeTest fails { XPathError } {
+    let off: u64 = p.peek_offset()
+    match p.tokens[p.pos].kind {
+        .Star => {
+            p.advance()
+            .Any
+        },
+        .PrefixStar { prefix } => {
+            let pr: str = prefix.clone()
+            p.advance()
+            .PrefixWildcard { prefix: pr }
+        },
+        .StarLocal { local } => {
+            let loc: str = local.clone()
+            p.advance()
+            .LocalWildcard { local: loc }
+        },
+        .QName { prefix, local } => {
+            let pr: str = prefix.clone()
+            let loc: str = local.clone()
+            p.advance()
+            .Name { prefix: .Some(pr), local: loc }
+        },
+        .Name { value } => {
+            let name: str = value.clone()
+            if p.pos + 1u64 < p.tokens.len() && p.tokens[p.pos + 1u64].kind is .LParen {
+                p.advance() // name
+                p.advance() // '('
+                if name == "text" {
+                    if !(p.tokens[p.pos].kind is .RParen) {
+                        fail XPathError.new("text() takes no arguments", p.peek_offset())
+                    }
+                    p.advance()
+                    return .Text
+                } else if name == "node" {
+                    if !(p.tokens[p.pos].kind is .RParen) {
+                        fail XPathError.new("node() takes no arguments", p.peek_offset())
+                    }
+                    p.advance()
+                    return .Node
+                } else if name == "comment" {
+                    if !(p.tokens[p.pos].kind is .RParen) {
+                        fail XPathError.new("comment() takes no arguments", p.peek_offset())
+                    }
+                    p.advance()
+                    return .Comment
+                } else if name == "processing-instruction" {
+                    let target: Option<str> = match p.tokens[p.pos].kind {
+                        .StrLit { value } => {
+                            let tv: str = value.clone()
+                            p.advance()
+                            .Some(tv)
+                        },
+                        _ => .None,
+                    }
+                    if !(p.tokens[p.pos].kind is .RParen) {
+                        fail XPathError.new("expected ')' closing processing-instruction()", p.peek_offset())
+                    }
+                    p.advance()
+                    return .PI { target }
+                } else {
+                    fail XPathError.new("unknown node test '$name()'", off)
+                }
+            }
+            p.advance()
+            .Name { prefix: .None, local: name }
+        },
+        _ => fail XPathError.new("expected node test in XPath step", off),
+    }
+}
+
+priv fn parse_predicates(mut p: XpParser) -> Vec<XPathExpr> fails { XPathError } {
+    let preds: Vec<XPathExpr> = []
+    while p.tokens[p.pos].kind is .LBracket {
+        p.advance()
+        let expr: XPathExpr = parse_or(mut p)?
+        if !(p.tokens[p.pos].kind is .RBracket) {
+            fail XPathError.new("expected ']' closing XPath predicate", p.peek_offset())
+        }
+        p.advance()
+        preds.push(move expr)
+    }
+    preds
+}

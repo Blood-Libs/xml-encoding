@@ -1,0 +1,140 @@
+// XPath 1.0 AST, value types, evaluation context, and errors.
+namespace xml_encoding.xml_dom
+
+/// Error returned when parsing or evaluating an XPath 1.0 expression.
+@derive(Eq, Show)
+pub struct XPathError {
+    pub message: str,
+    pub offset: u64,
+}
+
+pub fn XPathError.new(message: str, offset: u64) -> XPathError {
+    XPathError { message: message.clone(), offset }
+}
+
+/// An item in an XPath 1.0 node-set (either a DOM node or an element attribute).
+@derive(Copy, Eq, Show)
+pub enum XPathItem {
+    Node { id: NodeId },
+    Attribute { owner: NodeId, attr_idx: u64 },
+}
+
+/// Result of evaluating an XPath 1.0 expression.
+@derive(Eq, Show)
+pub enum XPathValue {
+    NodeSet { items: Vec<XPathItem> },
+    String { value: str },
+    Number { value: f64 },
+    Bool { value: bool },
+}
+
+/// Namespace configuration and options for evaluating XPath 1.0 queries.
+pub struct XPathContext {
+    priv namespaces: Vec<Namespace>,
+    priv default_ns: Option<str>,
+    priv ignore_namespaces: bool,
+}
+
+/// Creates a strict XPath 1.0 evaluation context (no prefix bindings, namespace-aware).
+pub fn XPathContext.new() -> XPathContext {
+    XPathContext {
+        namespaces: [],
+        default_ns: .None,
+        ignore_namespaces: false,
+    }
+}
+
+/// Binds an XPath namespace prefix (e.g. `"nfe"`) to a namespace URI.
+pub fn XPathContext.with_namespace(move ctx: XPathContext, prefix: str, uri: str) -> XPathContext {
+    let next: XPathContext = move ctx
+    next.namespaces.push(Namespace { prefix: .Some(prefix.clone()), uri: uri.clone() })
+    next
+}
+
+/// Sets a default namespace URI used when matching unprefixed element names in XPath expressions.
+pub fn XPathContext.with_default_namespace(move ctx: XPathContext, uri: str) -> XPathContext {
+    XPathContext { default_ns: .Some(uri.clone()), ..ctx }
+}
+
+/// When `true`, unprefixed element names in XPath match elements by local name regardless of XML namespace.
+pub fn XPathContext.with_ignore_namespaces(move ctx: XPathContext, ignore: bool) -> XPathContext {
+    XPathContext { ignore_namespaces: ignore, ..ctx }
+}
+
+/// Resolves an XPath prefix against this context.
+pub fn XPathContext.lookup_prefix(ctx: XPathContext, prefix: str) -> Option<str> {
+    if prefix == "xml" {
+        return .Some(NS_XML_URI)
+    }
+    let i: u64 = ctx.namespaces.len()
+    while i > 0u64 {
+        i -= 1u64
+        if ctx.namespaces[i].prefix == .Some(prefix.clone()) {
+            return .Some(ctx.namespaces[i].uri.clone())
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// Internal XPath 1.0 AST
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+priv enum Axis {
+    Child,
+    Descendant,
+    DescendantOrSelf,
+    Parent,
+    Ancestor,
+    AncestorOrSelf,
+    FollowingSibling,
+    PrecedingSibling,
+    SelfAxis,
+    Attribute,
+}
+
+priv enum NodeTest {
+    Any,
+    Name { prefix: Option<str>, local: str },
+    PrefixWildcard { prefix: str },
+    LocalWildcard { local: str },
+    Text,
+    Node,
+    Comment,
+    PI { target: Option<str> },
+}
+
+priv struct Step {
+    priv axis: Axis,
+    priv node_test: NodeTest,
+    priv predicates: Vec<XPathExpr>,
+}
+
+@derive(Copy, Eq, Show)
+priv enum BinOp {
+    Or,
+    And,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Union,
+}
+
+priv enum XPathExpr {
+    Path { absolute: bool, steps: Vec<Step> },
+    Filter { base: Box<XPathExpr>, predicates: Vec<XPathExpr>, tail_steps: Vec<Step> },
+    Binary { op: BinOp, left: Box<XPathExpr>, right: Box<XPathExpr> },
+    Neg { expr: Box<XPathExpr> },
+    FuncCall { name: str, args: Vec<XPathExpr> },
+    LiteralStr { value: str },
+    LiteralNum { value: f64 },
+}

@@ -1,0 +1,1057 @@
+// XPath 1.0 evaluator and public query API on `Document`, `Node`, and `XPathValue`.
+namespace xml_encoding.xml_dom
+
+// ============================================================================
+// Public XPath query entrypoints
+// ============================================================================
+
+/// Evaluates an XPath 1.0 expression against the document root using a strict context.
+pub fn Document.xpath(doc: Document, expr: str) -> XPathValue fails { XPathError } {
+    doc.xpath_from(NodeId.root(), expr, XPathContext.new())?
+}
+
+/// Evaluates an XPath 1.0 expression against the document root using a custom `XPathContext`.
+pub fn Document.xpath_with(doc: Document, expr: str, ctx: XPathContext) -> XPathValue fails { XPathError } {
+    doc.xpath_from(NodeId.root(), expr, ctx)?
+}
+
+/// Evaluates an XPath 1.0 expression starting from context node `id`.
+pub fn Document.xpath_from(doc: Document, id: NodeId, expr: str, ctx: XPathContext) -> XPathValue fails { XPathError } {
+    let ast: XPathExpr = parse_xpath_expr(expr)?
+    let eval_ctx: EvalState = EvalState {
+        doc_root: NodeId.root(),
+        current: .Node { id },
+        position: 1u64,
+        size: 1u64,
+    }
+    eval_expr(doc, ctx, eval_ctx, ast)?
+}
+
+/// Evaluates an XPath expression and returns string values of all matching items (or single string value).
+pub fn Document.xpath_strings(doc: Document, expr: str) -> Vec<str> fails { XPathError } {
+    doc.xpath_strings_with(expr, XPathContext.new())?
+}
+
+/// Evaluates an XPath expression with `ctx` and returns string values of all matching items.
+pub fn Document.xpath_strings_with(doc: Document, expr: str, ctx: XPathContext) -> Vec<str> fails { XPathError } {
+    let val: XPathValue = doc.xpath_with(expr, ctx)?
+    val.to_strings(doc)
+}
+
+/// Evaluates an XPath expression and returns its XPath string value (`""` for empty node-set).
+pub fn Document.xpath_string(doc: Document, expr: str) -> str fails { XPathError } {
+    let val: XPathValue = doc.xpath(expr)?
+    val.to_string_value(doc)
+}
+
+/// Evaluates an XPath expression with `ctx` and returns its XPath string value.
+pub fn Document.xpath_string_with(doc: Document, expr: str, ctx: XPathContext) -> str fails { XPathError } {
+    let val: XPathValue = doc.xpath_with(expr, ctx)?
+    val.to_string_value(doc)
+}
+
+/// Evaluates an XPath expression and returns all matching DOM `NodeId`s (excluding attributes).
+pub fn Document.xpath_nodes(doc: Document, expr: str) -> Vec<NodeId> fails { XPathError } {
+    doc.xpath_nodes_with(expr, XPathContext.new())?
+}
+
+/// Evaluates an XPath expression with `ctx` and returns all matching DOM `NodeId`s.
+pub fn Document.xpath_nodes_with(doc: Document, expr: str, ctx: XPathContext) -> Vec<NodeId> fails { XPathError } {
+    let val: XPathValue = doc.xpath_with(expr, ctx)?
+    val.node_ids()
+}
+
+/// Evaluates an XPath expression and converts the result via XPath `boolean()`.
+pub fn Document.xpath_bool(doc: Document, expr: str) -> bool fails { XPathError } {
+    let val: XPathValue = doc.xpath(expr)?
+    val.to_bool()
+}
+
+/// Evaluates an XPath expression and converts the result via XPath `number()`.
+pub fn Document.xpath_number(doc: Document, expr: str) -> f64 fails { XPathError } {
+    let val: XPathValue = doc.xpath(expr)?
+    val.to_number(doc)
+}
+
+/// Evaluates an XPath 1.0 expression with this `Node` as the context node.
+pub fn Node.xpath(n: Node, expr: str) -> XPathValue fails { XPathError } {
+    n.doc.xpath_from(n.id, expr, XPathContext.new())?
+}
+
+/// Evaluates an XPath 1.0 expression with this `Node` as context node and custom `XPathContext`.
+pub fn Node.xpath_with(n: Node, expr: str, ctx: XPathContext) -> XPathValue fails { XPathError } {
+    n.doc.xpath_from(n.id, expr, ctx)?
+}
+
+// ============================================================================
+// XPathValue conversions
+// ============================================================================
+
+/// Returns the XPath 1.0 string-value of a single `XPathItem`.
+pub fn XPathItem.string_value(item: XPathItem, doc: Document) -> str {
+    match item {
+        .Node { id } => doc.descendant_text_of(id),
+        .Attribute { attr_idx, .. } => doc.attributes[attr_idx].value.clone(),
+    }
+}
+
+/// Converts an `XPathValue` to a `Vec<str>` (one per item for `NodeSet`, single element otherwise).
+pub fn XPathValue.to_strings(v: XPathValue, doc: Document) -> Vec<str> {
+    match v {
+        .NodeSet { items } => {
+            let out: Vec<str> = []
+            for item in items {
+                out.push(item.string_value(doc))
+            }
+            out
+        },
+        _ => [v.to_string_value(doc)],
+    }
+}
+
+/// Extracts DOM `NodeId`s from a `NodeSet` value.
+pub fn XPathValue.node_ids(v: XPathValue) -> Vec<NodeId> {
+    let out: Vec<NodeId> = []
+    if v is .NodeSet { items } {
+        for item in items {
+            if item is .Node { id } {
+                out.push(id)
+            }
+        }
+    }
+    out
+}
+
+/// XPath 1.0 `string()` conversion.
+pub fn XPathValue.to_string_value(v: XPathValue, doc: Document) -> str {
+    match v {
+        .String { value } => value.clone(),
+        .Bool { value } => if value { "true" } else { "false" },
+        .Number { value } => format_xpath_number(value),
+        .NodeSet { items } => {
+            if items.is_empty() {
+                ""
+            } else {
+                items[0u64].string_value(doc)
+            }
+        },
+    }
+}
+
+/// XPath 1.0 `boolean()` conversion.
+pub fn XPathValue.to_bool(v: XPathValue) -> bool {
+    match v {
+        .Bool { value } => value,
+        .String { value } => !value.is_empty(),
+        .Number { value } => !std.f64.is_nan(value) && value != 0.0,
+        .NodeSet { items } => !items.is_empty(),
+    }
+}
+
+/// XPath 1.0 `number()` conversion.
+pub fn XPathValue.to_number(v: XPathValue, doc: Document) -> f64 {
+    match v {
+        .Number { value } => value,
+        .Bool { value } => if value { 1.0 } else { 0.0 },
+        .String { value } => parse_xpath_number(value),
+        .NodeSet { .. } => parse_xpath_number(v.to_string_value(doc)),
+    }
+}
+
+priv fn parse_xpath_number(s: str) -> f64 {
+    let trimmed: str = trim_xml_ws(s)
+    if trimmed.is_empty() {
+        return std.f64.NAN
+    }
+    // XPath 1.0 only allows optional leading `-` and ASCII digits/`.` (not `NaN`, `inf`, `e`).
+    let i: u64 = 0u64
+    let n: u64 = trimmed.len()
+    if trimmed.byte(0u64) == 45u8 { i = 1u64 }
+    let has_digit: bool = false
+    let has_dot: bool = false
+    while i < n {
+        let b: u8 = trimmed.byte(i)
+        if b >= 48u8 && b <= 57u8 {
+            has_digit = true
+        } else if b == 46u8 && !has_dot {
+            has_dot = true
+        } else {
+            return std.f64.NAN
+        }
+        i += 1u64
+    }
+    if !has_digit {
+        return std.f64.NAN
+    }
+    std.num.parse_f64(trimmed) catch { std.Malformed { .. } => std.f64.NAN }
+}
+
+priv fn format_xpath_number(x: f64) -> str {
+    if std.f64.is_nan(x) {
+        return "NaN"
+    }
+    if std.f64.is_infinite(x) {
+        return if x < 0.0 { "-Infinity" } else { "Infinity" }
+    }
+    if x == 0.0 {
+        return "0"
+    }
+    if std.f64.trunc(x) == x && x >= -9007199254740992.0 && x <= 9007199254740992.0 {
+        let iv: i64 = x.to_i64()
+        let out: str = ""
+        std.text.push_i64(mut out, iv)
+        return out
+    }
+    "$x"
+}
+
+priv fn trim_xml_ws(s: str) -> str {
+    let start: u64 = 0u64
+    let end: u64 = s.len()
+    while start < end && is_xml_space_byte(s.byte(start)) { start += 1u64 }
+    while end > start && is_xml_space_byte(s.byte(end - 1u64)) { end -= 1u64 }
+    s[start..end].clone()
+}
+
+priv fn normalize_xml_space(s: str) -> str {
+    let out: str = std.text.with_capacity(s.len())
+    let in_ws: bool = false
+    let started: bool = false
+    let i: u64 = 0u64
+    let n: u64 = s.len()
+    while i < n {
+        let b: u8 = s.byte(i)
+        if is_xml_space_byte(b) {
+            if started {
+                in_ws = true
+            }
+            i += 1u64
+        } else {
+            if in_ws {
+                out.push_byte(32u8)
+                in_ws = false
+            }
+            started = true
+            if b < 128u8 {
+                out.push_byte(b)
+                i += 1u64
+            } else {
+                let d: std.text.Decoded = std.text.decode_char(s, i)
+                out.push(s[i..i + d.len])
+                i += d.len
+            }
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Document-order sorting & deduplication
+// ============================================================================
+
+priv fn item_sort_key(item: XPathItem) -> (u64, u64, u64) {
+    match item {
+        .Node { id } => (id.index, 0u64, 0u64),
+        .Attribute { owner, attr_idx } => (owner.index, 1u64, attr_idx),
+    }
+}
+
+priv fn compare_items(a: XPathItem, b: XPathItem) -> Ordering {
+    let ka: (u64, u64, u64) = item_sort_key(a)
+    let kb: (u64, u64, u64) = item_sort_key(b)
+    if ka.0 < kb.0 { .Less }
+    else if ka.0 > kb.0 { .Greater }
+    else if ka.1 < kb.1 { .Less }
+    else if ka.1 > kb.1 { .Greater }
+    else if ka.2 < kb.2 { .Less }
+    else if ka.2 > kb.2 { .Greater }
+    else { .Equal }
+}
+
+priv fn sort_and_dedup_items(move items: Vec<XPathItem>) -> Vec<XPathItem> {
+    let arr: Vec<XPathItem> = move items
+    if arr.len() <= 1u64 {
+        return arr
+    }
+    arr.sort_by { (a: XPathItem, b: XPathItem) -> Ordering => compare_items(a, b) }
+    let out: Vec<XPathItem> = [arr[0u64]]
+    for i in 1u64..arr.len() {
+        if !(compare_items(arr[i], out[out.len() - 1u64]) is .Equal) {
+            out.push(arr[i])
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Core Evaluator
+// ============================================================================
+
+@derive(Copy)
+priv struct EvalState {
+    priv doc_root: NodeId,
+    priv current: XPathItem,
+    priv position: u64,
+    priv size: u64,
+}
+
+priv fn is_reverse_axis(axis: Axis) -> bool {
+    match axis {
+        .Parent | .Ancestor | .AncestorOrSelf | .PrecedingSibling => true,
+        _ => false,
+    }
+}
+
+priv fn matches_name_test(doc: Document, ctx: XPathContext, item: XPathItem, node_test: NodeTest) -> bool fails { XPathError } {
+    match node_test {
+        .Node => true,
+        .Text => match item {
+            .Node { id } => doc.nodes[id.index].node_type is .Text,
+            .Attribute { .. } => false,
+        },
+        .Comment => match item {
+            .Node { id } => doc.nodes[id.index].node_type is .Comment,
+            .Attribute { .. } => false,
+        },
+        .PI { target } => match item {
+            .Node { id } => {
+                if !(doc.nodes[id.index].node_type is .PI) {
+                    false
+                } else {
+                    match target {
+                        .None => true,
+                        .Some(t) => doc.nodes[id.index].text == t,
+                    }
+                }
+            },
+            .Attribute { .. } => false,
+        },
+        .Any => match item {
+            .Node { id } => doc.nodes[id.index].node_type is .Element,
+            .Attribute { .. } => true,
+        },
+        .PrefixWildcard { prefix } => {
+            let .Some(want_uri) = ctx.lookup_prefix(prefix) else {
+                fail XPathError.new("unbound namespace prefix '$prefix' in XPath", 0u64)
+            }
+            match item {
+                .Node { id } => {
+                    if !(doc.nodes[id.index].node_type is .Element) {
+                        false
+                    } else {
+                        match doc.nodes[id.index].namespace_idx {
+                            .Some(idx) => doc.namespaces[idx].uri == want_uri,
+                            .None => false,
+                        }
+                    }
+                },
+                .Attribute { attr_idx, .. } => match doc.attributes[attr_idx].namespace_idx {
+                    .Some(idx) => doc.namespaces[idx].uri == want_uri,
+                    .None => false,
+                },
+            }
+        },
+        .LocalWildcard { local } => match item {
+            .Node { id } => doc.nodes[id.index].node_type is .Element && doc.nodes[id.index].local == local,
+            .Attribute { attr_idx, .. } => doc.attributes[attr_idx].local == local,
+        },
+        .Name { prefix, local } => match item {
+            .Node { id } => {
+                if !(doc.nodes[id.index].node_type is .Element) || doc.nodes[id.index].local != local {
+                    return false
+                }
+                match prefix {
+                    .Some(pr) => {
+                        let .Some(want_uri) = ctx.lookup_prefix(pr) else {
+                            fail XPathError.new("unbound namespace prefix '$pr' in XPath", 0u64)
+                        }
+                        match doc.nodes[id.index].namespace_idx {
+                            .Some(idx) => doc.namespaces[idx].uri == want_uri,
+                            .None => false,
+                        }
+                    },
+                    .None => {
+                        if ctx.ignore_namespaces {
+                            true
+                        } else {
+                            match ctx.default_ns {
+                                .Some(def_uri) => match doc.nodes[id.index].namespace_idx {
+                                    .Some(idx) => doc.namespaces[idx].uri == def_uri,
+                                    .None => def_uri.is_empty(),
+                                },
+                                .None => doc.nodes[id.index].namespace_idx is .None,
+                            }
+                        }
+                    },
+                }
+            },
+            .Attribute { attr_idx, .. } => {
+                if doc.attributes[attr_idx].local != local {
+                    return false
+                }
+                match prefix {
+                    .Some(pr) => {
+                        let .Some(want_uri) = ctx.lookup_prefix(pr) else {
+                            fail XPathError.new("unbound namespace prefix '$pr' in XPath", 0u64)
+                        }
+                        match doc.attributes[attr_idx].namespace_idx {
+                            .Some(idx) => doc.namespaces[idx].uri == want_uri,
+                            .None => false,
+                        }
+                    },
+                    .None => doc.attributes[attr_idx].namespace_idx is .None,
+                }
+            },
+        },
+    }
+}
+
+/// Collects raw axis candidates in axis order (proximity order for reverse axes, doc order for forward axes).
+priv fn collect_axis(doc: Document, from: XPathItem, axis: Axis) -> Vec<XPathItem> {
+    let res: Vec<XPathItem> = []
+    match from {
+        .Attribute { owner, .. } => match axis {
+            .SelfAxis => res.push(from),
+            .Parent => res.push(.Node { id: owner }),
+            .Ancestor => {
+                let anc: Vec<NodeId> = doc.ancestor_ids(owner)
+                for a in anc { res.push(.Node { id: a }) }
+            },
+            .AncestorOrSelf => {
+                res.push(from)
+                let anc: Vec<NodeId> = doc.ancestor_ids(owner)
+                for a in anc { res.push(.Node { id: a }) }
+            },
+            _ => (),
+        },
+        .Node { id } => match axis {
+            .SelfAxis => res.push(.Node { id }),
+            .Child => {
+                let cur: Option<NodeId> = doc.nodes[id.index].first_child
+                while cur is .Some(cid) {
+                    res.push(.Node { id: cid })
+                    cur = doc.nodes[cid.index].next_sibling
+                }
+            },
+            .Descendant => {
+                let stop: u64 = subtree_end_index(doc, id)
+                for idx in (id.index + 1u64)..stop {
+                    res.push(.Node { id: NodeId.new(idx) })
+                }
+            },
+            .DescendantOrSelf => {
+                let stop: u64 = subtree_end_index(doc, id)
+                for idx in id.index..stop {
+                    res.push(.Node { id: NodeId.new(idx) })
+                }
+            },
+            .Parent => {
+                if doc.nodes[id.index].parent is .Some(pid) {
+                    res.push(.Node { id: pid })
+                }
+            },
+            .Ancestor => {
+                let cur: Option<NodeId> = doc.nodes[id.index].parent
+                while cur is .Some(pid) {
+                    res.push(.Node { id: pid })
+                    cur = doc.nodes[pid.index].parent
+                }
+            },
+            .AncestorOrSelf => {
+                let cur: Option<NodeId> = .Some(id)
+                while cur is .Some(pid) {
+                    res.push(.Node { id: pid })
+                    cur = doc.nodes[pid.index].parent
+                }
+            },
+            .FollowingSibling => {
+                let cur: Option<NodeId> = doc.nodes[id.index].next_sibling
+                while cur is .Some(sid) {
+                    res.push(.Node { id: sid })
+                    cur = doc.nodes[sid.index].next_sibling
+                }
+            },
+            .PrecedingSibling => {
+                let cur: Option<NodeId> = doc.nodes[id.index].prev_sibling
+                while cur is .Some(sid) {
+                    res.push(.Node { id: sid })
+                    cur = doc.nodes[sid.index].prev_sibling
+                }
+            },
+            .Attribute => {
+                if doc.nodes[id.index].node_type is .Element {
+                    let a0: u64 = doc.nodes[id.index].attr_start
+                    let a1: u64 = doc.nodes[id.index].attr_end
+                    for k in a0..a1 {
+                        res.push(.Attribute { owner: id, attr_idx: k })
+                    }
+                }
+            },
+        },
+    }
+    res
+}
+
+priv fn apply_predicates(doc: Document, ctx: XPathContext, doc_root: NodeId, move items: Vec<XPathItem>, preds: Vec<XPathExpr>) -> Vec<XPathItem> fails { XPathError } {
+    let cur: Vec<XPathItem> = move items
+    for p_idx in 0u64..preds.len() {
+        let size: u64 = cur.len()
+        let next: Vec<XPathItem> = []
+        for idx in 0u64..size {
+            let pos1: u64 = idx + 1u64
+            let ev: EvalState = EvalState {
+                doc_root,
+                current: cur[idx],
+                position: pos1,
+                size,
+            }
+            let val: XPathValue = eval_expr(doc, ctx, ev, preds[p_idx])?
+            let keep: bool = match val {
+                .Number { value } => !std.f64.is_nan(value) && value == pos1.to_f64(),
+                _ => val.to_bool(),
+            }
+            if keep {
+                next.push(cur[idx])
+            }
+        }
+        cur = next
+    }
+    cur
+}
+
+priv fn eval_steps(doc: Document, ctx: XPathContext, doc_root: NodeId, move start_items: Vec<XPathItem>, steps: Vec<Step>) -> Vec<XPathItem> fails { XPathError } {
+    let current: Vec<XPathItem> = move start_items
+    for s_idx in 0u64..steps.len() {
+        let step_axis: Axis = steps[s_idx].axis
+        let combined: Vec<XPathItem> = []
+        for c_idx in 0u64..current.len() {
+            let raw: Vec<XPathItem> = collect_axis(doc, current[c_idx], step_axis)
+            let matched: Vec<XPathItem> = []
+            for r_idx in 0u64..raw.len() {
+                if matches_name_test(doc, ctx, raw[r_idx], steps[s_idx].node_test)? {
+                    matched.push(raw[r_idx])
+                }
+            }
+            let filtered: Vec<XPathItem> = if steps[s_idx].predicates.is_empty() {
+                matched
+            } else {
+                // Reverse axes evaluate predicates in proximity order (already produced by `collect_axis`).
+                apply_predicates(doc, ctx, doc_root, move matched, steps[s_idx].predicates)?
+            }
+            let _ = is_reverse_axis(step_axis)
+            for f_item in filtered {
+                combined.push(f_item)
+            }
+        }
+        current = sort_and_dedup_items(move combined)
+    }
+    current
+}
+
+priv fn eval_expr(doc: Document, ctx: XPathContext, st: EvalState, expr: XPathExpr) -> XPathValue fails { XPathError } {
+    match expr {
+        .LiteralStr { value } => .String { value: value.clone() },
+        .LiteralNum { value } => .Number { value },
+        .Neg { expr: inner } => {
+            let v: XPathValue = eval_expr(doc, ctx, st, inner.get())?
+            .Number { value: -v.to_number(doc) }
+        },
+        .Path { absolute, steps } => {
+            let start: Vec<XPathItem> = if absolute {
+                [.Node { id: st.doc_root }]
+            } else {
+                [st.current]
+            }
+            let items: Vec<XPathItem> = eval_steps(doc, ctx, st.doc_root, move start, steps)?
+            .NodeSet { items }
+        },
+        .Filter { base, predicates, tail_steps } => {
+            let bval: XPathValue = eval_expr(doc, ctx, st, base.get())?
+            let .NodeSet { items } = bval else {
+                fail XPathError.new("filter predicate or path step requires a node-set", 0u64)
+            }
+            let filtered: Vec<XPathItem> = apply_predicates(doc, ctx, st.doc_root, move items, predicates)?
+            let final_items: Vec<XPathItem> = if tail_steps.is_empty() {
+                filtered
+            } else {
+                eval_steps(doc, ctx, st.doc_root, move filtered, tail_steps)?
+            }
+            .NodeSet { items: final_items }
+        },
+        .Binary { op, left, right } => eval_binary(doc, ctx, st, op, left.get(), right.get())?,
+        .FuncCall { name, args } => eval_function(doc, ctx, st, name, args)?,
+    }
+}
+
+priv fn eval_binary(doc: Document, ctx: XPathContext, st: EvalState, op: BinOp, left_expr: XPathExpr, right_expr: XPathExpr) -> XPathValue fails { XPathError } {
+    // Short-circuit logical operators
+    if op is .Or {
+        let lv: XPathValue = eval_expr(doc, ctx, st, left_expr)?
+        if lv.to_bool() {
+            return .Bool { value: true }
+        }
+        let rv: XPathValue = eval_expr(doc, ctx, st, right_expr)?
+        return .Bool { value: rv.to_bool() }
+    }
+    if op is .And {
+        let lv: XPathValue = eval_expr(doc, ctx, st, left_expr)?
+        if !lv.to_bool() {
+            return .Bool { value: false }
+        }
+        let rv: XPathValue = eval_expr(doc, ctx, st, right_expr)?
+        return .Bool { value: rv.to_bool() }
+    }
+    let lv: XPathValue = eval_expr(doc, ctx, st, left_expr)?
+    let rv: XPathValue = eval_expr(doc, ctx, st, right_expr)?
+    match op {
+        .Union => {
+            let .NodeSet { items: li } = lv else {
+                fail XPathError.new("left operand of '|' must be a node-set", 0u64)
+            }
+            let .NodeSet { items: ri } = rv else {
+                fail XPathError.new("right operand of '|' must be a node-set", 0u64)
+            }
+            let merged: Vec<XPathItem> = []
+            for x in li { merged.push(x) }
+            for y in ri { merged.push(y) }
+            .NodeSet { items: sort_and_dedup_items(move merged) }
+        },
+        .Add => .Number { value: lv.to_number(doc) + rv.to_number(doc) },
+        .Sub => .Number { value: lv.to_number(doc) - rv.to_number(doc) },
+        .Mul => .Number { value: lv.to_number(doc) * rv.to_number(doc) },
+        .Div => {
+            let a: f64 = lv.to_number(doc)
+            let b: f64 = rv.to_number(doc)
+            let res: f64 = if b == 0.0 {
+                if a == 0.0 || std.f64.is_nan(a) { std.f64.NAN }
+                else if a > 0.0 { std.f64.INFINITY }
+                else { std.f64.NEG_INFINITY }
+            } else {
+                a / b
+            }
+            .Number { value: res }
+        },
+        .Mod => {
+            let a: f64 = lv.to_number(doc)
+            let b: f64 = rv.to_number(doc)
+            let res: f64 = if b == 0.0 || std.f64.is_nan(a) || std.f64.is_nan(b) || std.f64.is_infinite(a) {
+                std.f64.NAN
+            } else {
+                a - std.f64.trunc(a / b) * b
+            }
+            .Number { value: res }
+        },
+        .Eq | .Ne | .Lt | .Le | .Gt | .Ge => .Bool { value: eval_comparison(doc, op, lv, rv) },
+        _ => .Bool { value: false },
+    }
+}
+
+priv fn cmp_f64(op: BinOp, a: f64, b: f64) -> bool {
+    match op {
+        .Eq => a == b,
+        .Ne => a != b,
+        .Lt => a < b,
+        .Le => a <= b,
+        .Gt => a > b,
+        .Ge => a >= b,
+        _ => false,
+    }
+}
+
+priv fn cmp_str(op: BinOp, a: str, b: str) -> bool {
+    match op {
+        .Eq => a == b,
+        .Ne => a != b,
+        _ => cmp_f64(op, parse_xpath_number(a), parse_xpath_number(b)),
+    }
+}
+
+priv fn eval_comparison(doc: Document, op: BinOp, lv: XPathValue, rv: XPathValue) -> bool {
+    // XPath 1.0 §3.4 existential comparison semantics for node-sets
+    match (lv, rv) {
+        (.NodeSet { items: ls }, .NodeSet { items: rs }) => {
+            for a in ls {
+                let sa: str = a.string_value(doc)
+                for b in rs {
+                    if cmp_str(op, sa, b.string_value(doc)) {
+                        return true
+                    }
+                }
+            }
+            false
+        },
+        (.NodeSet { items }, .Bool { value }) => {
+            let lb: bool = !items.is_empty()
+            match op {
+                .Eq => lb == value,
+                .Ne => lb != value,
+                _ => cmp_f64(op, if lb { 1.0 } else { 0.0 }, if value { 1.0 } else { 0.0 }),
+            }
+        },
+        (.Bool { value }, .NodeSet { items }) => {
+            let rb: bool = !items.is_empty()
+            match op {
+                .Eq => value == rb,
+                .Ne => value != rb,
+                _ => cmp_f64(op, if value { 1.0 } else { 0.0 }, if rb { 1.0 } else { 0.0 }),
+            }
+        },
+        (.NodeSet { items }, .Number { value }) => {
+            for a in items {
+                if cmp_f64(op, parse_xpath_number(a.string_value(doc)), value) {
+                    return true
+                }
+            }
+            false
+        },
+        (.Number { value }, .NodeSet { items }) => {
+            for b in items {
+                if cmp_f64(op, value, parse_xpath_number(b.string_value(doc))) {
+                    return true
+                }
+            }
+            false
+        },
+        (.NodeSet { items }, .String { value }) => {
+            for a in items {
+                if cmp_str(op, a.string_value(doc), value) {
+                    return true
+                }
+            }
+            false
+        },
+        (.String { value }, .NodeSet { items }) => {
+            for b in items {
+                if cmp_str(op, value, b.string_value(doc)) {
+                    return true
+                }
+            }
+            false
+        },
+        (a, b) => {
+            if op is .Eq | .Ne {
+                if (a is .Bool { .. }) || (b is .Bool { .. }) {
+                    let ab: bool = a.to_bool()
+                    let bb: bool = b.to_bool()
+                    if op is .Eq { ab == bb } else { ab != bb }
+                } else if (a is .Number { .. }) || (b is .Number { .. }) {
+                    cmp_f64(op, a.to_number(doc), b.to_number(doc))
+                } else {
+                    cmp_str(op, a.to_string_value(doc), b.to_string_value(doc))
+                }
+            } else {
+                cmp_f64(op, a.to_number(doc), b.to_number(doc))
+            }
+        },
+    }
+}
+
+priv fn item_name(doc: Document, item: XPathItem) -> str {
+    match item {
+        .Node { id } => match doc.nodes[id.index].node_type {
+            .Element => doc.qname_of(id),
+            .PI => doc.nodes[id.index].text.clone(),
+            _ => "",
+        },
+        .Attribute { attr_idx, .. } => {
+            let loc: str = doc.attributes[attr_idx].local.clone()
+            match doc.attributes[attr_idx].prefix {
+                .Some(p) => "$p:$loc",
+                .None => loc,
+            }
+        },
+    }
+}
+
+priv fn item_local_name(doc: Document, item: XPathItem) -> str {
+    match item {
+        .Node { id } => match doc.nodes[id.index].node_type {
+            .Element => doc.nodes[id.index].local.clone(),
+            .PI => doc.nodes[id.index].text.clone(),
+            _ => "",
+        },
+        .Attribute { attr_idx, .. } => doc.attributes[attr_idx].local.clone(),
+    }
+}
+
+priv fn item_ns_uri(doc: Document, item: XPathItem) -> str {
+    match item {
+        .Node { id } => match doc.nodes[id.index].namespace_idx {
+            .Some(idx) => doc.namespaces[idx].uri.clone(),
+            .None => "",
+        },
+        .Attribute { attr_idx, .. } => match doc.attributes[attr_idx].namespace_idx {
+            .Some(idx) => doc.namespaces[idx].uri.clone(),
+            .None => "",
+        },
+    }
+}
+
+priv fn require_arity(name: str, got: u64, min_a: u64, max_a: u64) fails { XPathError } {
+    if got < min_a || got > max_a {
+        fail XPathError.new("wrong number of arguments for '$name()'", 0u64)
+    }
+}
+
+priv fn eval_optional_first_item(doc: Document, ctx: XPathContext, st: EvalState, args: Vec<XPathExpr>) -> Option<XPathItem> fails { XPathError } {
+    if args.is_empty() {
+        return .Some(st.current)
+    }
+    let v: XPathValue = eval_expr(doc, ctx, st, args[0u64])?
+    let .NodeSet { items } = v else {
+        fail XPathError.new("expected node-set argument", 0u64)
+    }
+    if items.is_empty() { .None } else { .Some(items[0u64]) }
+}
+
+priv fn xpath_substring(s: str, start_f: f64, len_opt: Option<f64>) -> str {
+    if std.f64.is_nan(start_f) {
+        return ""
+    }
+    let start_r: f64 = xpath_round_f64(start_f)
+    let end_r: f64 = match len_opt {
+        .None => std.f64.INFINITY,
+        .Some(lf) => {
+            if std.f64.is_nan(lf) { return "" }
+            start_r + xpath_round_f64(lf)
+        },
+    }
+    let out: str = ""
+    let pos: u64 = 1u64
+    for ch in s.chars() {
+        let pf: f64 = pos.to_f64()
+        if pf >= start_r && pf < end_r {
+            std.text.push_char(mut out, ch)
+        }
+        pos += 1u64
+    }
+    out
+}
+
+priv fn xpath_translate(s: str, from_s: str, to_s: str) -> str {
+    let from_chars: Vec<u32> = []
+    for ch in from_s.chars() {
+        let cp: u32 = ch
+        from_chars.push(cp)
+    }
+    let to_chars: Vec<u32> = []
+    for ch in to_s.chars() {
+        let cp: u32 = ch
+        to_chars.push(cp)
+    }
+    let out: str = std.text.with_capacity(s.len())
+    for ch in s.chars() {
+        let cp: u32 = ch
+        let found: Option<u64> = .None
+        for i in 0u64..from_chars.len() {
+            if from_chars[i] == cp {
+                found = .Some(i)
+                break
+            }
+        }
+        match found {
+            .None => std.text.push_scalar(mut out, cp),
+            .Some(idx) => {
+                if idx < to_chars.len() {
+                    std.text.push_scalar(mut out, to_chars[idx])
+                }
+            },
+        }
+    }
+    out
+}
+
+priv fn xpath_round_f64(x: f64) -> f64 {
+    if std.f64.is_nan(x) || std.f64.is_infinite(x) || x == 0.0 {
+        x
+    } else if x >= -0.5 && x < 0.0 {
+        -0.0
+    } else {
+        std.f64.floor(x + 0.5)
+    }
+}
+
+priv fn eval_function(doc: Document, ctx: XPathContext, st: EvalState, name: str, args: Vec<XPathExpr>) -> XPathValue fails { XPathError } {
+    let argc: u64 = args.len()
+    match name {
+        "last" => {
+            require_arity(name, argc, 0u64, 0u64)?
+            .Number { value: st.size.to_f64() }
+        },
+        "position" => {
+            require_arity(name, argc, 0u64, 0u64)?
+            .Number { value: st.position.to_f64() }
+        },
+        "count" => {
+            require_arity(name, argc, 1u64, 1u64)?
+            let v: XPathValue = eval_expr(doc, ctx, st, args[0u64])?
+            let .NodeSet { items } = v else {
+                fail XPathError.new("count() argument must be a node-set", 0u64)
+            }
+            .Number { value: items.len().to_f64() }
+        },
+        "name" => {
+            require_arity(name, argc, 0u64, 1u64)?
+            match eval_optional_first_item(doc, ctx, st, args)? {
+                .Some(it) => .String { value: item_name(doc, it) },
+                .None => .String { value: "" },
+            }
+        },
+        "local-name" => {
+            require_arity(name, argc, 0u64, 1u64)?
+            match eval_optional_first_item(doc, ctx, st, args)? {
+                .Some(it) => .String { value: item_local_name(doc, it) },
+                .None => .String { value: "" },
+            }
+        },
+        "namespace-uri" => {
+            require_arity(name, argc, 0u64, 1u64)?
+            match eval_optional_first_item(doc, ctx, st, args)? {
+                .Some(it) => .String { value: item_ns_uri(doc, it) },
+                .None => .String { value: "" },
+            }
+        },
+        "string" => {
+            require_arity(name, argc, 0u64, 1u64)?
+            if argc == 0u64 {
+                .String { value: st.current.string_value(doc) }
+            } else {
+                let v: XPathValue = eval_expr(doc, ctx, st, args[0u64])?
+                .String { value: v.to_string_value(doc) }
+            }
+        },
+        "concat" => {
+            if argc < 2u64 {
+                fail XPathError.new("concat() requires at least 2 arguments", 0u64)
+            }
+            let out: str = ""
+            for i in 0u64..argc {
+                let v: XPathValue = eval_expr(doc, ctx, st, args[i])?
+                out.push(v.to_string_value(doc))
+            }
+            .String { value: out }
+        },
+        "starts-with" => {
+            require_arity(name, argc, 2u64, 2u64)?
+            let s1: str = eval_expr(doc, ctx, st, args[0u64])?.to_string_value(doc)
+            let s2: str = eval_expr(doc, ctx, st, args[1u64])?.to_string_value(doc)
+            .Bool { value: s1.starts_with(s2) }
+        },
+        "contains" => {
+            require_arity(name, argc, 2u64, 2u64)?
+            let s1: str = eval_expr(doc, ctx, st, args[0u64])?.to_string_value(doc)
+            let s2: str = eval_expr(doc, ctx, st, args[1u64])?.to_string_value(doc)
+            .Bool { value: s1.contains(s2) }
+        },
+        "substring-before" => {
+            require_arity(name, argc, 2u64, 2u64)?
+            let s1: str = eval_expr(doc, ctx, st, args[0u64])?.to_string_value(doc)
+            let s2: str = eval_expr(doc, ctx, st, args[1u64])?.to_string_value(doc)
+            if s2.is_empty() {
+                .String { value: "" }
+            } else {
+                let pos: u64 = s1.find(s2) catch { NotFound { .. } => return .String { value: "" } }
+                .String { value: s1[0u64..pos].clone() }
+            }
+        },
+        "substring-after" => {
+            require_arity(name, argc, 2u64, 2u64)?
+            let s1: str = eval_expr(doc, ctx, st, args[0u64])?.to_string_value(doc)
+            let s2: str = eval_expr(doc, ctx, st, args[1u64])?.to_string_value(doc)
+            if s2.is_empty() {
+                .String { value: s1 }
+            } else {
+                let pos: u64 = s1.find(s2) catch { NotFound { .. } => return .String { value: "" } }
+                .String { value: s1[pos + s2.len()..s1.len()].clone() }
+            }
+        },
+        "substring" => {
+            require_arity(name, argc, 2u64, 3u64)?
+            let s: str = eval_expr(doc, ctx, st, args[0u64])?.to_string_value(doc)
+            let start_f: f64 = eval_expr(doc, ctx, st, args[1u64])?.to_number(doc)
+            let len_opt: Option<f64> = if argc == 3u64 {
+                .Some(eval_expr(doc, ctx, st, args[2u64])?.to_number(doc))
+            } else {
+                .None
+            }
+            .String { value: xpath_substring(s, start_f, len_opt) }
+        },
+        "string-length" => {
+            require_arity(name, argc, 0u64, 1u64)?
+            let s: str = if argc == 0u64 {
+                st.current.string_value(doc)
+            } else {
+                eval_expr(doc, ctx, st, args[0u64])?.to_string_value(doc)
+            }
+            .Number { value: std.text.char_count(s).to_f64() }
+        },
+        "normalize-space" => {
+            require_arity(name, argc, 0u64, 1u64)?
+            let s: str = if argc == 0u64 {
+                st.current.string_value(doc)
+            } else {
+                eval_expr(doc, ctx, st, args[0u64])?.to_string_value(doc)
+            }
+            .String { value: normalize_xml_space(s) }
+        },
+        "translate" => {
+            require_arity(name, argc, 3u64, 3u64)?
+            let s: str = eval_expr(doc, ctx, st, args[0u64])?.to_string_value(doc)
+            let from_s: str = eval_expr(doc, ctx, st, args[1u64])?.to_string_value(doc)
+            let to_s: str = eval_expr(doc, ctx, st, args[2u64])?.to_string_value(doc)
+            .String { value: xpath_translate(s, from_s, to_s) }
+        },
+        "boolean" => {
+            require_arity(name, argc, 1u64, 1u64)?
+            .Bool { value: eval_expr(doc, ctx, st, args[0u64])?.to_bool() }
+        },
+        "not" => {
+            require_arity(name, argc, 1u64, 1u64)?
+            .Bool { value: !eval_expr(doc, ctx, st, args[0u64])?.to_bool() }
+        },
+        "true" => {
+            require_arity(name, argc, 0u64, 0u64)?
+            .Bool { value: true }
+        },
+        "false" => {
+            require_arity(name, argc, 0u64, 0u64)?
+            .Bool { value: false }
+        },
+        "number" => {
+            require_arity(name, argc, 0u64, 1u64)?
+            if argc == 0u64 {
+                .Number { value: parse_xpath_number(st.current.string_value(doc)) }
+            } else {
+                .Number { value: eval_expr(doc, ctx, st, args[0u64])?.to_number(doc) }
+            }
+        },
+        "sum" => {
+            require_arity(name, argc, 1u64, 1u64)?
+            let v: XPathValue = eval_expr(doc, ctx, st, args[0u64])?
+            let .NodeSet { items } = v else {
+                fail XPathError.new("sum() argument must be a node-set", 0u64)
+            }
+            let acc: f64 = 0.0
+            for item in items {
+                acc = acc + parse_xpath_number(item.string_value(doc))
+            }
+            .Number { value: acc }
+        },
+        "floor" => {
+            require_arity(name, argc, 1u64, 1u64)?
+            let x: f64 = eval_expr(doc, ctx, st, args[0u64])?.to_number(doc)
+            .Number { value: std.f64.floor(x) }
+        },
+        "ceiling" => {
+            require_arity(name, argc, 1u64, 1u64)?
+            let x: f64 = eval_expr(doc, ctx, st, args[0u64])?.to_number(doc)
+            .Number { value: std.f64.ceil(x) }
+        },
+        "round" => {
+            require_arity(name, argc, 1u64, 1u64)?
+            let x: f64 = eval_expr(doc, ctx, st, args[0u64])?.to_number(doc)
+            .Number { value: xpath_round_f64(x) }
+        },
+        _ => fail XPathError.new("unknown XPath function '$name()'", 0u64),
+    }
+}

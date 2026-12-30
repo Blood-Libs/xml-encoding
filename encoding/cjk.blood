@@ -1,0 +1,1641 @@
+// WHATWG CJK streaming decoders & encoders: Shift_JIS, EUC-JP, ISO-2022-JP, GBK, GB18030, Big5, EUC-KR.
+// Algorithms follow the WHATWG Encoding Standard & hsivonen/encoding_rs.
+namespace xml_encoding.encoding
+
+// ============================================================================
+// Shared JIS 0208 / JIS 0212 / GB18030 / CP949 / Big5 table lookup helpers
+// ============================================================================
+
+priv fn jis0208_symbol_decode(pointer: u64) -> Option<u16> {
+    let n: u64 = tbl_len(JIS0208_SYMBOL_TRIPLES)
+    let i: u64 = 0u64
+    while i < n {
+        let start: u64 = tbl_u16(JIS0208_SYMBOL_TRIPLES, i).to_u64()
+        let length: u64 = tbl_u16(JIS0208_SYMBOL_TRIPLES, i + 1u64).to_u64()
+        if pointer >= start && (pointer - start) < length {
+            let offset: u64 = tbl_u16(JIS0208_SYMBOL_TRIPLES, i + 2u64).to_u64()
+            return .Some(tbl_u16(JIS0208_SYMBOLS, (pointer - start) + offset))
+        }
+        i += 3u64
+    }
+    .None
+}
+
+priv fn jis0208_symbol_encode(bmp: u16) -> Option<u64> {
+    let n: u64 = tbl_len(JIS0208_SYMBOL_TRIPLES)
+    let i: u64 = 0u64
+    while i < n {
+        let ptr_start: u64 = tbl_u16(JIS0208_SYMBOL_TRIPLES, i).to_u64()
+        let length: u64 = tbl_u16(JIS0208_SYMBOL_TRIPLES, i + 1u64).to_u64()
+        let sym_start: u64 = tbl_u16(JIS0208_SYMBOL_TRIPLES, i + 2u64).to_u64()
+        for k in 0u64..length {
+            if tbl_u16(JIS0208_SYMBOLS, sym_start + k) == bmp {
+                return .Some(ptr_start + k)
+            }
+        }
+        i += 3u64
+    }
+    .None
+}
+
+priv fn ibm_symbol_encode(bmp: u16) -> Option<u64> {
+    match tbl_find_range(JIS0208_SYMBOLS, IBM_SYMBOL_START, IBM_SYMBOL_END, bmp) {
+        .Some(pos) => .Some(pos + IBM_SYMBOL_POINTER_START),
+        .None => .None,
+    }
+}
+
+priv fn jis0208_range_decode(pointer: u64) -> Option<u16> {
+    let n: u64 = tbl_len(JIS0208_RANGE_TRIPLES)
+    let i: u64 = 0u64
+    while i < n {
+        let start: u64 = tbl_u16(JIS0208_RANGE_TRIPLES, i).to_u64()
+        let length: u64 = tbl_u16(JIS0208_RANGE_TRIPLES, i + 1u64).to_u64()
+        if pointer >= start && (pointer - start) < length {
+            let offset: u64 = tbl_u16(JIS0208_RANGE_TRIPLES, i + 2u64).to_u64()
+            return .Some(((pointer - start) + offset).to_u16())
+        }
+        i += 3u64
+    }
+    .None
+}
+
+priv fn jis0208_range_encode(bmp: u16) -> Option<u64> {
+    let n: u64 = tbl_len(JIS0208_RANGE_TRIPLES)
+    let i: u64 = 0u64
+    let b: u64 = bmp.to_u64()
+    while i < n {
+        let start: u64 = tbl_u16(JIS0208_RANGE_TRIPLES, i + 2u64).to_u64()
+        let length: u64 = tbl_u16(JIS0208_RANGE_TRIPLES, i + 1u64).to_u64()
+        if b >= start && (b - start) < length {
+            let offset: u64 = tbl_u16(JIS0208_RANGE_TRIPLES, i).to_u64()
+            return .Some((b - start) + offset)
+        }
+        i += 3u64
+    }
+    .None
+}
+
+priv fn jis0212_accented_decode(pointer: u64) -> Option<u16> {
+    let n: u64 = tbl_len(JIS0212_ACCENTED_TRIPLES)
+    let i: u64 = 0u64
+    while i < n {
+        let start: u64 = tbl_u16(JIS0212_ACCENTED_TRIPLES, i).to_u64()
+        let length: u64 = tbl_u16(JIS0212_ACCENTED_TRIPLES, i + 1u64).to_u64()
+        if pointer >= start && (pointer - start) < length {
+            let offset: u64 = tbl_u16(JIS0212_ACCENTED_TRIPLES, i + 2u64).to_u64()
+            let candidate: u16 = tbl_u16(JIS0212_ACCENTED, (pointer - start) + offset)
+            if candidate == 0u16 {
+                return .None
+            }
+            return .Some(candidate)
+        }
+        i += 3u64
+    }
+    .None
+}
+
+priv fn jis0208_decode_pointer(pointer: u64, allow_upper_ibm: bool, allow_pua: bool) -> Option<u16> {
+    if pointer >= 1410u64 && (pointer - 1410u64) < tbl_len(JIS0208_LEVEL1_KANJI) {
+        return .Some(tbl_u16(JIS0208_LEVEL1_KANJI, pointer - 1410u64))
+    }
+    if pointer >= 4418u64 && (pointer - 4418u64) < tbl_len(JIS0208_LEVEL2_AND_ADDITIONAL_KANJI) {
+        return .Some(tbl_u16(JIS0208_LEVEL2_AND_ADDITIONAL_KANJI, pointer - 4418u64))
+    }
+    if allow_upper_ibm && pointer >= 10744u64 && (pointer - 10744u64) < tbl_len(IBM_KANJI) {
+        return .Some(tbl_u16(IBM_KANJI, pointer - 10744u64))
+    }
+    if pointer >= 8272u64 && (pointer - 8272u64) < tbl_len(IBM_KANJI) {
+        return .Some(tbl_u16(IBM_KANJI, pointer - 8272u64))
+    }
+    if allow_pua && pointer >= 8836u64 && pointer <= 10715u64 {
+        return .Some((0xE000u64 - 8836u64 + pointer).to_u16())
+    }
+    if jis0208_symbol_decode(pointer) is .Some(bmp) {
+        return .Some(bmp)
+    }
+    jis0208_range_decode(pointer)
+}
+
+// ============================================================================
+// Shift_JIS (streaming decoder + encoder)
+// ============================================================================
+
+@derive(Copy, Eq)
+priv struct LeadState {
+    priv has_lead: bool,
+    priv lead_minus_offset: u8,
+}
+
+priv fn new_lead_state() -> LeadState {
+    LeadState { has_lead: false, lead_minus_offset: 0u8 }
+}
+
+priv fn shift_jis_decode_chunk(mut st: LeadState, src: [u8], is_last: bool, mut out: str) -> bool {
+    let had_errors: bool = false
+    let i: u64 = 0u64
+    let n: u64 = src.len
+    while i < n {
+        let b: u8 = src[i]
+        if !st.has_lead {
+            if b < 0x80u8 {
+                out.push_byte(b)
+                i += 1u64
+            } else if b == 0x80u8 {
+                std.text.push_scalar(mut out, 0x80u32)
+                i += 1u64
+            } else if b >= 0xA1u8 && b <= 0xDFu8 {
+                std.text.push_scalar(mut out, 0xFF61u32 + (b - 0xA1u8).to_u32())
+                i += 1u64
+            } else if b >= 0x81u8 && b <= 0x9Fu8 {
+                st.has_lead = true
+                st.lead_minus_offset = b - 0x81u8
+                i += 1u64
+            } else if b >= 0xE0u8 && b <= 0xFCu8 {
+                st.has_lead = true
+                st.lead_minus_offset = b - 0xC1u8
+                i += 1u64
+            } else {
+                std.text.push_scalar(mut out, 0xFFFDu32)
+                had_errors = true
+                i += 1u64
+            }
+        } else {
+            let lead_off: u8 = st.lead_minus_offset
+            st.has_lead = false
+            // Fast-track Hiragana
+            if lead_off == 0x01u8 && b >= 0x9Fu8 && (b - 0x9Fu8) < 0x53u8 {
+                std.text.push_scalar(mut out, 0x3041u32 + (b - 0x9Fu8).to_u32())
+                i += 1u64
+            } else {
+                let trail_opt: Option<u8> = if b >= 0x40u8 && b <= 0x7Eu8 {
+                    .Some(b - 0x40u8)
+                } else if b >= 0x80u8 && b <= 0xFCu8 {
+                    .Some(b - 0x41u8)
+                } else {
+                    .None
+                }
+                match trail_opt {
+                    .None => {
+                        std.text.push_scalar(mut out, 0xFFFDu32)
+                        had_errors = true
+                        if b >= 0x80u8 {
+                            i += 1u64
+                        }
+                        // If ASCII (< 0x80), do not consume `b`: reprocess next iteration.
+                    },
+                    .Some(trail_off) => {
+                        if lead_off == 0x02u8 && trail_off < 0x56u8 {
+                            std.text.push_scalar(mut out, 0x30A1u32 + trail_off.to_u32())
+                            i += 1u64
+                        } else {
+                            let pointer: u64 = lead_off.to_u64() * 188u64 + trail_off.to_u64()
+                            match jis0208_decode_pointer(pointer, true, true) {
+                                .Some(bmp) => {
+                                    std.text.push_scalar(mut out, bmp.to_u32())
+                                    i += 1u64
+                                },
+                                .None => {
+                                    std.text.push_scalar(mut out, 0xFFFDu32)
+                                    had_errors = true
+                                    if b >= 0x80u8 {
+                                        i += 1u64
+                                    }
+                                },
+                            }
+                        }
+                    },
+                }
+            }
+        }
+    }
+    if is_last && st.has_lead {
+        st.has_lead = false
+        std.text.push_scalar(mut out, 0xFFFDu32)
+        had_errors = true
+    }
+    had_errors
+}
+
+priv fn shift_jis_ptr_to_bytes(pointer: u64) -> (u8, u8) {
+    let lead: u64 = pointer / 188u64
+    let lead_offset: u64 = if lead < 0x1Fu64 { 0x81u64 } else { 0xC1u64 }
+    let trail: u64 = pointer % 188u64
+    let trail_offset: u64 = if trail < 0x3Fu64 { 0x40u64 } else { 0x41u64 }
+    ((lead + lead_offset).to_u8(), (trail + trail_offset).to_u8())
+}
+
+priv fn shift_jis_encode_kanji(bmp: u16) -> Option<(u8, u8)> {
+    if bmp == 0x4EDDu16 {
+        return .Some(shift_jis_ptr_to_bytes(23u64))
+    }
+    if tbl_find_range(JIS0208_LEVEL1_KANJI, 0u64, tbl_len(JIS0208_LEVEL1_KANJI), bmp) is .Some(pos) {
+        return .Some(shift_jis_ptr_to_bytes(1410u64 + pos))
+    }
+    if tbl_find_range(JIS0208_LEVEL2_AND_ADDITIONAL_KANJI, 0u64, tbl_len(JIS0208_LEVEL2_AND_ADDITIONAL_KANJI), bmp) is .Some(pos) {
+        return .Some(shift_jis_ptr_to_bytes(4418u64 + pos))
+    }
+    if tbl_find_range(IBM_KANJI, 0u64, tbl_len(IBM_KANJI), bmp) is .Some(pos) {
+        return .Some(shift_jis_ptr_to_bytes(10744u64 + pos))
+    }
+    .None
+}
+
+priv fn shift_jis_encode(s: str, html_fallback: bool) -> EncodeResult {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    let had_unmappable: bool = false
+    for ch in s.chars() {
+        let cp: u32 = ch
+        if cp < 0x80u32 {
+            out.push_byte(cp.to_u8())
+        } else if cp > 0xFFFFu32 {
+            had_unmappable = true
+            if html_fallback { push_html_ncr(mut out, cp) } else { out.push_byte(63u8) }
+        } else {
+            let bmp: u16 = cp.to_u16()
+            if bmp >= 0x3041u16 && (bmp - 0x3041u16) < 0x53u16 {
+                out.push_byte(0x82u8)
+                out.push_byte((0x9Fu16 + (bmp - 0x3041u16)).to_u8())
+            } else if bmp >= 0x4E00u16 && bmp <= 0x9FA0u16 {
+                match shift_jis_encode_kanji(bmp) {
+                    .Some((l, t)) => { out.push_byte(l); out.push_byte(t) },
+                    .None => {
+                        had_unmappable = true
+                        if html_fallback { push_html_ncr(mut out, cp) } else { out.push_byte(63u8) }
+                    },
+                }
+            } else if bmp >= 0x30A1u16 && (bmp - 0x30A1u16) < 0x56u16 {
+                let d: u16 = bmp - 0x30A1u16
+                let t_off: u16 = if d < 0x3Fu16 { 0x40u16 } else { 0x41u16 }
+                out.push_byte(0x83u8)
+                out.push_byte((t_off + d).to_u8())
+            } else if bmp >= 0x3000u16 && bmp < 0x3003u16 {
+                out.push_byte(0x81u8)
+                out.push_byte((0x40u16 + (bmp - 0x3000u16)).to_u8())
+            } else if bmp == 0x00A5u16 {
+                out.push_byte(0x5Cu8)
+            } else if bmp == 0x0080u16 {
+                out.push_byte(0x80u8)
+            } else if bmp == 0x203Eu16 {
+                out.push_byte(0x7Eu8)
+            } else if bmp >= 0xFF61u16 && bmp <= 0xFF9Fu16 {
+                out.push_byte((bmp - (0xFF61u16 - 0xA1u16)).to_u8())
+            } else if bmp == 0x2212u16 {
+                out.push_byte(0x81u8)
+                out.push_byte(0x7Cu8)
+            } else {
+                let ptr_opt: Option<u64> = if bmp >= 0x2170u16 && bmp <= 0x2179u16 {
+                    .Some(10716u64 + (bmp - 0x2170u16).to_u64())
+                } else if jis0208_range_encode(bmp) is .Some(p) {
+                    .Some(p)
+                } else if (bmp >= 0xFA0Eu16 && bmp <= 0xFA2Du16) || bmp == 0xF929u16 || bmp == 0xF9DCu16 {
+                    match tbl_find_range(IBM_KANJI, 0u64, tbl_len(IBM_KANJI), bmp) {
+                        .Some(pos) => .Some(10744u64 + pos),
+                        .None => .None,
+                    }
+                } else {
+                    jis0208_symbol_encode(bmp)
+                }
+                match ptr_opt {
+                    .Some(ptr) => {
+                        let (l, t) = shift_jis_ptr_to_bytes(ptr)
+                        out.push_byte(l)
+                        out.push_byte(t)
+                    },
+                    .None => {
+                        had_unmappable = true
+                        if html_fallback { push_html_ncr(mut out, cp) } else { out.push_byte(63u8) }
+                    },
+                }
+            }
+        }
+    }
+    EncodeResult {
+        bytes: std.bytes.Bytes.into_vec(move out),
+        encoding: .ShiftJis,
+        had_unmappable,
+    }
+}
+
+// ============================================================================
+// EUC-JP (streaming decoder + encoder)
+// ============================================================================
+
+@derive(Copy, Eq)
+priv enum EucJpPending {
+    None,
+    Jis0208Lead { lead_minus_offset: u8 },
+    Jis0212Shift,
+    Jis0212Lead { lead_minus_offset: u8 },
+    HalfWidthKatakana,
+}
+
+@derive(Copy, Eq)
+priv struct EucJpState {
+    priv pending: EucJpPending,
+}
+
+priv fn new_euc_jp_state() -> EucJpState {
+    EucJpState { pending: .None }
+}
+
+priv fn euc_jp_decode_chunk(mut st: EucJpState, src: [u8], is_last: bool, mut out: str) -> bool {
+    let had_errors: bool = false
+    let i: u64 = 0u64
+    let n: u64 = src.len
+    while i < n {
+        let b: u8 = src[i]
+        match st.pending {
+            .None => {
+                if b < 0x80u8 {
+                    out.push_byte(b)
+                    i += 1u64
+                } else if b >= 0xA1u8 && b <= 0xFEu8 {
+                    st.pending = .Jis0208Lead { lead_minus_offset: b - 0xA1u8 }
+                    i += 1u64
+                } else if b == 0x8Eu8 {
+                    st.pending = .HalfWidthKatakana
+                    i += 1u64
+                } else if b == 0x8Fu8 {
+                    st.pending = .Jis0212Shift
+                    i += 1u64
+                } else {
+                    std.text.push_scalar(mut out, 0xFFFDu32)
+                    had_errors = true
+                    i += 1u64
+                }
+            },
+            .HalfWidthKatakana => {
+                st.pending = .None
+                if b >= 0xA1u8 && b <= 0xDFu8 {
+                    std.text.push_scalar(mut out, 0xFF61u32 + (b - 0xA1u8).to_u32())
+                    i += 1u64
+                } else {
+                    std.text.push_scalar(mut out, 0xFFFDu32)
+                    had_errors = true
+                    if b >= 0x80u8 { i += 1u64 }
+                }
+            },
+            .Jis0212Shift => {
+                if b >= 0xA1u8 && b <= 0xFEu8 {
+                    st.pending = .Jis0212Lead { lead_minus_offset: b - 0xA1u8 }
+                    i += 1u64
+                } else {
+                    st.pending = .None
+                    std.text.push_scalar(mut out, 0xFFFDu32)
+                    had_errors = true
+                    if b >= 0x80u8 { i += 1u64 }
+                }
+            },
+            .Jis0212Lead { lead_minus_offset } => {
+                st.pending = .None
+                if b >= 0xA1u8 && b <= 0xFEu8 {
+                    let pointer: u64 = lead_minus_offset.to_u64() * 94u64 + (b - 0xA1u8).to_u64()
+                    let cp_opt: Option<u16> = if pointer >= 1410u64 && (pointer - 1410u64) < tbl_len(JIS0212_KANJI) {
+                        .Some(tbl_u16(JIS0212_KANJI, pointer - 1410u64))
+                    } else if jis0212_accented_decode(pointer) is .Some(bmp) {
+                        .Some(bmp)
+                    } else if pointer >= 597u64 && pointer <= 607u64 {
+                        .Some((0x0402u64 + (pointer - 597u64)).to_u16())
+                    } else if pointer >= 645u64 && pointer <= 655u64 {
+                        .Some((0x0452u64 + (pointer - 645u64)).to_u16())
+                    } else {
+                        .None
+                    }
+                    match cp_opt {
+                        .Some(bmp) => std.text.push_scalar(mut out, bmp.to_u32()),
+                        .None => {
+                            std.text.push_scalar(mut out, 0xFFFDu32)
+                            had_errors = true
+                        },
+                    }
+                    i += 1u64
+                } else {
+                    std.text.push_scalar(mut out, 0xFFFDu32)
+                    had_errors = true
+                    if b >= 0x80u8 { i += 1u64 }
+                }
+            },
+            .Jis0208Lead { lead_minus_offset } => {
+                st.pending = .None
+                if b >= 0xA1u8 && b <= 0xFEu8 {
+                    let trail_off: u8 = b - 0xA1u8
+                    if lead_minus_offset == 0x03u8 && trail_off < 0x53u8 {
+                        std.text.push_scalar(mut out, 0x3041u32 + trail_off.to_u32())
+                    } else if lead_minus_offset == 0x04u8 && trail_off < 0x56u8 {
+                        std.text.push_scalar(mut out, 0x30A1u32 + trail_off.to_u32())
+                    } else {
+                        let pointer: u64 = lead_minus_offset.to_u64() * 94u64 + trail_off.to_u64()
+                        match jis0208_decode_pointer(pointer, false, false) {
+                            .Some(bmp) => std.text.push_scalar(mut out, bmp.to_u32()),
+                            .None => {
+                                std.text.push_scalar(mut out, 0xFFFDu32)
+                                had_errors = true
+                            },
+                        }
+                    }
+                    i += 1u64
+                } else {
+                    std.text.push_scalar(mut out, 0xFFFDu32)
+                    had_errors = true
+                    if b >= 0x80u8 { i += 1u64 }
+                }
+            },
+        }
+    }
+    if is_last && !(st.pending is .None) {
+        st.pending = .None
+        std.text.push_scalar(mut out, 0xFFFDu32)
+        had_errors = true
+    }
+    had_errors
+}
+
+priv fn euc_jp_encode_kanji(bmp: u16) -> Option<(u8, u8)> {
+    if bmp == 0x4EDDu16 {
+        return .Some((0xA1u8, 0xB8u8))
+    }
+    if tbl_find_range(JIS0208_LEVEL1_KANJI, 0u64, tbl_len(JIS0208_LEVEL1_KANJI), bmp) is .Some(pos) {
+        return .Some((((pos / 94u64) + 0xB0u64).to_u8(), ((pos % 94u64) + 0xA1u64).to_u8()))
+    }
+    if tbl_find_range(JIS0208_LEVEL2_AND_ADDITIONAL_KANJI, 0u64, tbl_len(JIS0208_LEVEL2_AND_ADDITIONAL_KANJI), bmp) is .Some(pos) {
+        return .Some((((pos / 94u64) + 0xD0u64).to_u8(), ((pos % 94u64) + 0xA1u64).to_u8()))
+    }
+    if tbl_find_range(IBM_KANJI, 0u64, tbl_len(IBM_KANJI), bmp) is .Some(pos) {
+        return .Some((((pos / 94u64) + 0xF9u64).to_u8(), ((pos % 94u64) + 0xA1u64).to_u8()))
+    }
+    .None
+}
+
+priv fn euc_jp_encode(s: str, html_fallback: bool) -> EncodeResult {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    let had_unmappable: bool = false
+    for ch in s.chars() {
+        let cp: u32 = ch
+        if cp < 0x80u32 {
+            out.push_byte(cp.to_u8())
+        } else if cp > 0xFFFFu32 {
+            had_unmappable = true
+            if html_fallback { push_html_ncr(mut out, cp) } else { out.push_byte(63u8) }
+        } else {
+            let bmp: u16 = cp.to_u16()
+            if bmp >= 0x3041u16 && (bmp - 0x3041u16) < 0x53u16 {
+                out.push_byte(0xA4u8)
+                out.push_byte((0xA1u16 + (bmp - 0x3041u16)).to_u8())
+            } else if bmp >= 0x4E00u16 && bmp <= 0x9FA0u16 {
+                match euc_jp_encode_kanji(bmp) {
+                    .Some((l, t)) => { out.push_byte(l); out.push_byte(t) },
+                    .None => {
+                        had_unmappable = true
+                        if html_fallback { push_html_ncr(mut out, cp) } else { out.push_byte(63u8) }
+                    },
+                }
+            } else if bmp >= 0x30A1u16 && (bmp - 0x30A1u16) < 0x56u16 {
+                out.push_byte(0xA5u8)
+                out.push_byte((0xA1u16 + (bmp - 0x30A1u16)).to_u8())
+            } else if bmp >= 0x3000u16 && bmp < 0x3003u16 {
+                out.push_byte(0xA1u8)
+                out.push_byte((0xA1u16 + (bmp - 0x3000u16)).to_u8())
+            } else if bmp == 0x00A5u16 {
+                out.push_byte(0x5Cu8)
+            } else if bmp == 0x203Eu16 {
+                out.push_byte(0x7Eu8)
+            } else if bmp >= 0xFF61u16 && bmp <= 0xFF9Fu16 {
+                out.push_byte(0x8Eu8)
+                out.push_byte((bmp - (0xFF61u16 - 0xA1u16)).to_u8())
+            } else if bmp == 0x2212u16 {
+                out.push_byte(0xA1u8)
+                out.push_byte(0xDDu8)
+            } else {
+                let pair_opt: Option<(u8, u8)> = if jis0208_range_encode(bmp) is .Some(p) {
+                    .Some((((p / 94u64) + 0xA1u64).to_u8(), ((p % 94u64) + 0xA1u64).to_u8()))
+                } else if (bmp >= 0xFA0Eu16 && bmp <= 0xFA2Du16) || bmp == 0xF929u16 || bmp == 0xF9DCu16 {
+                    match tbl_find_range(IBM_KANJI, 0u64, tbl_len(IBM_KANJI), bmp) {
+                        .Some(pos) => .Some((((pos / 94u64) + 0xF9u64).to_u8(), ((pos % 94u64) + 0xA1u64).to_u8())),
+                        .None => .None,
+                    }
+                } else if ibm_symbol_encode(bmp) is .Some(p) {
+                    .Some((((p / 94u64) + 0xA1u64).to_u8(), ((p % 94u64) + 0xA1u64).to_u8()))
+                } else if jis0208_symbol_encode(bmp) is .Some(p) {
+                    .Some((((p / 94u64) + 0xA1u64).to_u8(), ((p % 94u64) + 0xA1u64).to_u8()))
+                } else {
+                    .None
+                }
+                match pair_opt {
+                    .Some((l, t)) => { out.push_byte(l); out.push_byte(t) },
+                    .None => {
+                        had_unmappable = true
+                        if html_fallback { push_html_ncr(mut out, cp) } else { out.push_byte(63u8) }
+                    },
+                }
+            }
+        }
+    }
+    EncodeResult {
+        bytes: std.bytes.Bytes.into_vec(move out),
+        encoding: .EucJp,
+        had_unmappable,
+    }
+}
+
+// ============================================================================
+// ISO-2022-JP (streaming decoder + encoder)
+// ============================================================================
+
+@derive(Copy, Eq)
+priv enum Iso2022Mode {
+    Ascii,
+    Roman,
+    Katakana,
+    LeadByte,
+    TrailByte,
+    EscapeStart,
+    Escape,
+}
+
+@derive(Copy, Eq)
+priv struct Iso2022JpState {
+    priv decoder_state: Iso2022Mode,
+    priv output_state: Iso2022Mode,
+    priv lead: u8,
+    priv output_flag: bool,
+}
+
+priv fn new_iso2022_jp_state() -> Iso2022JpState {
+    Iso2022JpState {
+        decoder_state: .Ascii,
+        output_state: .Ascii,
+        lead: 0u8,
+        output_flag: false,
+    }
+}
+
+priv fn iso2022_emit_prepended(mut st: Iso2022JpState, mut out: str) {
+    st.output_flag = false
+    let ch: u8 = st.lead
+    match st.decoder_state {
+        .Ascii | .Roman => {
+            if ch < 128u8 {
+                out.push_byte(ch)
+            }
+            st.lead = 0u8
+        },
+        .Katakana => {
+            std.text.push_scalar(mut out, 0xFF61u32 + (ch - 0x21u8).to_u32())
+            st.lead = 0u8
+        },
+        .LeadByte => {
+            st.decoder_state = .TrailByte
+        },
+        _ => { st.lead = 0u8 },
+    }
+}
+
+priv fn iso2022_jp_decode_chunk(mut st: Iso2022JpState, src: [u8], is_last: bool, mut out: str) -> bool {
+    let had_errors: bool = false
+    let i: u64 = 0u64
+    let n: u64 = src.len
+    while i < n {
+        let b: u8 = src[i]
+        match st.decoder_state {
+            .Ascii => {
+                if b == 0x1Bu8 {
+                    st.decoder_state = .EscapeStart
+                    i += 1u64
+                } else {
+                    st.output_flag = false
+                    if b > 0x7Fu8 || b == 0x0Eu8 || b == 0x0Fu8 {
+                        std.text.push_scalar(mut out, 0xFFFDu32)
+                        had_errors = true
+                    } else {
+                        out.push_byte(b)
+                    }
+                    i += 1u64
+                }
+            },
+            .Roman => {
+                if b == 0x1Bu8 {
+                    st.decoder_state = .EscapeStart
+                    i += 1u64
+                } else {
+                    st.output_flag = false
+                    if b == 0x5Cu8 {
+                        std.text.push_scalar(mut out, 0x00A5u32)
+                    } else if b == 0x7Eu8 {
+                        std.text.push_scalar(mut out, 0x203Eu32)
+                    } else if b > 0x7Fu8 || b == 0x0Eu8 || b == 0x0Fu8 {
+                        std.text.push_scalar(mut out, 0xFFFDu32)
+                        had_errors = true
+                    } else {
+                        out.push_byte(b)
+                    }
+                    i += 1u64
+                }
+            },
+            .Katakana => {
+                if b == 0x1Bu8 {
+                    st.decoder_state = .EscapeStart
+                    i += 1u64
+                } else {
+                    st.output_flag = false
+                    if b >= 0x21u8 && b <= 0x5Fu8 {
+                        std.text.push_scalar(mut out, 0xFF61u32 + (b - 0x21u8).to_u32())
+                    } else {
+                        std.text.push_scalar(mut out, 0xFFFDu32)
+                        had_errors = true
+                    }
+                    i += 1u64
+                }
+            },
+            .LeadByte => {
+                if b == 0x1Bu8 {
+                    st.decoder_state = .EscapeStart
+                    i += 1u64
+                } else {
+                    st.output_flag = false
+                    if b >= 0x21u8 && b <= 0x7Eu8 {
+                        st.lead = b
+                        st.decoder_state = .TrailByte
+                    } else {
+                        std.text.push_scalar(mut out, 0xFFFDu32)
+                        had_errors = true
+                    }
+                    i += 1u64
+                }
+            },
+            .TrailByte => {
+                if b == 0x1Bu8 {
+                    st.decoder_state = .EscapeStart
+                    std.text.push_scalar(mut out, 0xFFFDu32)
+                    had_errors = true
+                    i += 1u64
+                } else {
+                    st.decoder_state = .LeadByte
+                    let lead_off: u8 = st.lead - 0x21u8
+                    if b >= 0x21u8 && b <= 0x7Eu8 {
+                        let trail_off: u8 = b - 0x21u8
+                        if lead_off == 0x03u8 && trail_off < 0x53u8 {
+                            std.text.push_scalar(mut out, 0x3041u32 + trail_off.to_u32())
+                        } else if lead_off == 0x04u8 && trail_off < 0x56u8 {
+                            std.text.push_scalar(mut out, 0x30A1u32 + trail_off.to_u32())
+                        } else {
+                            let pointer: u64 = lead_off.to_u64() * 94u64 + trail_off.to_u64()
+                            match jis0208_decode_pointer(pointer, false, false) {
+                                .Some(bmp) => std.text.push_scalar(mut out, bmp.to_u32()),
+                                .None => {
+                                    std.text.push_scalar(mut out, 0xFFFDu32)
+                                    had_errors = true
+                                },
+                            }
+                        }
+                    } else {
+                        std.text.push_scalar(mut out, 0xFFFDu32)
+                        had_errors = true
+                    }
+                    i += 1u64
+                }
+            },
+            .EscapeStart => {
+                if b == 0x24u8 || b == 0x28u8 {
+                    st.lead = b
+                    st.decoder_state = .Escape
+                    i += 1u64
+                } else {
+                    st.output_flag = false
+                    st.decoder_state = st.output_state
+                    std.text.push_scalar(mut out, 0xFFFDu32)
+                    had_errors = true
+                    // Reprocess `b`
+                }
+            },
+            .Escape => {
+                let first: u8 = st.lead
+                st.lead = 0u8
+                let new_state: Option<Iso2022Mode> = if first == 0x28u8 {
+                    if b == 0x42u8 { .Some(.Ascii) }
+                    else if b == 0x4Au8 { .Some(.Roman) }
+                    else if b == 0x49u8 { .Some(.Katakana) }
+                    else { .None }
+                } else if first == 0x24u8 {
+                    if b == 0x40u8 || b == 0x42u8 { .Some(.LeadByte) }
+                    else { .None }
+                } else {
+                    .None
+                }
+                match new_state {
+                    .Some(ns) => {
+                        let prev_flag: bool = st.output_flag
+                        st.output_flag = true
+                        st.decoder_state = ns
+                        st.output_state = ns
+                        i += 1u64
+                        if prev_flag {
+                            std.text.push_scalar(mut out, 0xFFFDu32)
+                            had_errors = true
+                        }
+                    },
+                    .None => {
+                        st.lead = first
+                        st.decoder_state = st.output_state
+                        std.text.push_scalar(mut out, 0xFFFDu32)
+                        had_errors = true
+                        iso2022_emit_prepended(mut st, mut out)
+                        // Reprocess `b`
+                    },
+                }
+            },
+        }
+    }
+    if is_last {
+        match st.decoder_state {
+            .TrailByte | .EscapeStart => {
+                st.decoder_state = st.output_state
+                std.text.push_scalar(mut out, 0xFFFDu32)
+                had_errors = true
+            },
+            .Escape => {
+                st.decoder_state = st.output_state
+                std.text.push_scalar(mut out, 0xFFFDu32)
+                had_errors = true
+                iso2022_emit_prepended(mut st, mut out)
+            },
+            _ => (),
+        }
+    }
+    had_errors
+}
+
+priv fn iso2022_jp_encode(s: str, html_fallback: bool) -> EncodeResult {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    let had_unmappable: bool = false
+    // 0 = Ascii, 1 = Roman, 2 = Jis0208
+    let state: u8 = 0u8
+    for ch in s.chars() {
+        let cp: u32 = ch
+        if (state == 0u8 || state == 1u8) && (cp == 0x0Eu32 || cp == 0x0Fu32 || cp == 0x1Bu32) {
+            had_unmappable = true
+            if html_fallback { push_html_ncr(mut out, 0xFFFDu32) } else { out.push_byte(63u8) }
+        } else if cp < 0x80u32 && cp != 0x0Eu32 && cp != 0x0Fu32 && cp != 0x1Bu32 {
+            if state == 1u8 && (cp == 0x5Cu32 || cp == 0x7Eu32) {
+                out.push_byte(0x1Bu8); out.push_byte(0x28u8); out.push_byte(0x42u8)
+                state = 0u8
+            } else if state == 2u8 {
+                out.push_byte(0x1Bu8); out.push_byte(0x28u8); out.push_byte(0x42u8)
+                state = 0u8
+            }
+            out.push_byte(cp.to_u8())
+        } else if cp == 0x00A5u32 || cp == 0x203Eu32 {
+            if state != 1u8 {
+                out.push_byte(0x1Bu8); out.push_byte(0x28u8); out.push_byte(0x4Au8)
+                state = 1u8
+            }
+            out.push_byte(if cp == 0x00A5u32 { 0x5Cu8 } else { 0x7Eu8 })
+        } else if cp > 0xFFFFu32 {
+            if state != 0u8 {
+                out.push_byte(0x1Bu8); out.push_byte(0x28u8); out.push_byte(0x42u8)
+                state = 0u8
+            }
+            had_unmappable = true
+            if html_fallback { push_html_ncr(mut out, cp) } else { out.push_byte(63u8) }
+        } else {
+            let bmp: u16 = cp.to_u16()
+            let pair_opt: Option<(u8, u8)> = if bmp >= 0xFF61u16 && bmp <= 0xFF9Fu16 {
+                let trail_byte: u8 = ISO_2022_JP_HALF_WIDTH_TRAIL[(bmp - 0xFF61u16).to_u64()]
+                let lead_byte: u8 = if trail_byte >= 0xA1u8 { 0x25u8 } else { 0x21u8 }
+                let adj_trail: u8 = if trail_byte >= 0xA1u8 { trail_byte - 0x80u8 } else { trail_byte }
+                .Some((lead_byte, adj_trail))
+            } else if bmp >= 0x3041u16 && (bmp - 0x3041u16) < 0x53u16 {
+                .Some((0x24u8, (0x21u16 + (bmp - 0x3041u16)).to_u8()))
+            } else if bmp >= 0x30A1u16 && (bmp - 0x30A1u16) < 0x56u16 {
+                .Some((0x25u8, (0x21u16 + (bmp - 0x30A1u16)).to_u8()))
+            } else if bmp == 0x2212u16 {
+                .Some((0x21u8, 0x5Du8))
+            } else if bmp >= 0x4E00u16 && bmp <= 0x9FA0u16 {
+                match euc_jp_encode_kanji(bmp) {
+                    .Some((l, t)) => .Some((l - 0x80u8, t - 0x80u8)),
+                    .None => .None,
+                }
+            } else if jis0208_range_encode(bmp) is .Some(p) {
+                .Some((((p / 94u64) + 0x21u64).to_u8(), ((p % 94u64) + 0x21u64).to_u8()))
+            } else if jis0208_symbol_encode(bmp) is .Some(p) {
+                .Some((((p / 94u64) + 0x21u64).to_u8(), ((p % 94u64) + 0x21u64).to_u8()))
+            } else {
+                .None
+            }
+            match pair_opt {
+                .Some((l, t)) => {
+                    if state != 2u8 {
+                        out.push_byte(0x1Bu8); out.push_byte(0x24u8); out.push_byte(0x42u8)
+                        state = 2u8
+                    }
+                    out.push_byte(l)
+                    out.push_byte(t)
+                },
+                .None => {
+                    if state != 0u8 {
+                        out.push_byte(0x1Bu8); out.push_byte(0x28u8); out.push_byte(0x42u8)
+                        state = 0u8
+                    }
+                    had_unmappable = true
+                    if html_fallback { push_html_ncr(mut out, cp) } else { out.push_byte(63u8) }
+                },
+            }
+        }
+    }
+    if state != 0u8 {
+        out.push_byte(0x1Bu8); out.push_byte(0x28u8); out.push_byte(0x42u8)
+    }
+    EncodeResult {
+        bytes: std.bytes.Bytes.into_vec(move out),
+        encoding: .Iso2022Jp,
+        had_unmappable,
+    }
+}
+
+// ============================================================================
+// GBK / GB18030 (streaming decoder + encoder)
+// ============================================================================
+
+@derive(Copy, Eq)
+priv struct Gb18030State {
+    // 0 = none, else (byte_val - offset) + 1
+    priv first: u8,
+    priv second: u8,
+    priv third: u8,
+}
+
+priv fn new_gb18030_state() -> Gb18030State {
+    Gb18030State { first: 0u8, second: 0u8, third: 0u8 }
+}
+
+priv fn gb18030_decode_two(first_off: u8, second: u8, mut out: str) -> Option<bool> {
+    // Returns .Some(true) on decoded, .None on malformed (caller decides unread if second < 0x80)
+    if first_off >= 0x20u8 {
+        if second >= 0xA1u8 && second <= 0xFEu8 {
+            let trail_off: u64 = (second - 0xA1u8).to_u64()
+            if first_off >= 0x2Fu8 && first_off < 0x77u8 {
+                let hp: u64 = (first_off - 0x2Fu8).to_u64() * 94u64 + trail_off
+                std.text.push_scalar(mut out, tbl_u16(GB2312_HANZI, hp).to_u32())
+                return .Some(true)
+            } else if first_off == 0x20u8 {
+                std.text.push_scalar(mut out, tbl_u16(GB2312_SYMBOLS, trail_off).to_u32())
+                return .Some(true)
+            } else if first_off == 0x25u8 && trail_off >= 63u64 && (trail_off - 63u64) < tbl_len(GB2312_SYMBOLS_AFTER_GREEK) {
+                std.text.push_scalar(mut out, tbl_u16(GB2312_SYMBOLS_AFTER_GREEK, trail_off - 63u64).to_u32())
+                return .Some(true)
+            } else if first_off == 0x27u8 && trail_off < tbl_len(GB2312_PINYIN) {
+                std.text.push_scalar(mut out, tbl_u16(GB2312_PINYIN, trail_off).to_u32())
+                return .Some(true)
+            } else if first_off > 0x76u8 {
+                let pua: u32 = 0xE234u32 + ((first_off - 0x77u8).to_u32() * 94u32) + trail_off.to_u32()
+                std.text.push_scalar(mut out, pua)
+                return .Some(true)
+            } else {
+                let ptr: u16 = ((first_off - 0x21u8).to_u64() * 94u64 + trail_off).to_u16()
+                let bmp: u16 = tbl_map_ranges_n(GB2312_OTHER_POINTERS, tbl_len(GB2312_OTHER_POINTERS) - 1u64, GB2312_OTHER_UNSORTED_OFFSETS, ptr)
+                std.text.push_scalar(mut out, bmp.to_u32())
+                return .Some(true)
+            }
+        }
+        let trail_opt: Option<u64> = if second >= 0x40u8 && second <= 0x7Eu8 {
+            .Some((second - 0x40u8).to_u64())
+        } else if second >= 0x80u8 && second <= 0xA0u8 {
+            .Some((second - 0x41u8).to_u64())
+        } else {
+            .None
+        }
+        let .Some(trail_off) = trail_opt else { return .None }
+        let left_lead: u64 = (first_off - 0x20u8).to_u64()
+        let left_ptr: u64 = left_lead * 96u64 + trail_off
+        let ideo_start: u64 = (0x29u64 - 0x20u64) * 96u64
+        let ideo_len: u64 = ((0x7Du64 - 0x29u64) * 96u64) - 5u64
+        if left_ptr >= ideo_start && (left_ptr - ideo_start) < ideo_len {
+            let bmp: u16 = tbl_map_ranges(GBK_LEFT_IDEOGRAPH_POINTERS, GBK_LEFT_IDEOGRAPH_OFFSETS, (left_ptr - ideo_start).to_u16())
+            std.text.push_scalar(mut out, bmp.to_u32())
+            return .Some(true)
+        } else if left_ptr < ideo_start {
+            let bmp: u16 = tbl_map_ranges_n(GBK_OTHER_POINTERS, tbl_len(GBK_OTHER_POINTERS) - 1u64, GBK_OTHER_UNSORTED_OFFSETS, left_ptr.to_u16())
+            std.text.push_scalar(mut out, bmp.to_u32())
+            return .Some(true)
+        } else {
+            let bot_ptr: u64 = left_ptr - (((0x7Du64 - 0x20u64) * 96u64) - 5u64)
+            std.text.push_scalar(mut out, tbl_u16(GBK_BOTTOM, bot_ptr).to_u32())
+            return .Some(true)
+        }
+    }
+    // GBK top ideograph range (first_off < 0x20)
+    let trail_opt: Option<u64> = if second >= 0x40u8 && second <= 0x7Eu8 {
+        .Some((second - 0x40u8).to_u64())
+    } else if second >= 0x80u8 && second <= 0xFEu8 {
+        .Some((second - 0x41u8).to_u64())
+    } else {
+        .None
+    }
+    let .Some(trail_off) = trail_opt else { return .None }
+    let ptr: u64 = first_off.to_u64() * 190u64 + trail_off
+    let bmp: u16 = tbl_map_ranges(GBK_TOP_IDEOGRAPH_POINTERS, GBK_TOP_IDEOGRAPH_OFFSETS, ptr.to_u16())
+    std.text.push_scalar(mut out, bmp.to_u32())
+    .Some(true)
+}
+
+priv fn gb18030_step_byte(mut st: Gb18030State, b: u8, mut out: str, mut replay: Vec<u8>) -> bool {
+    // Returns true if an error occurred on this step.
+    if st.third != 0u8 {
+        let f: u64 = (st.first - 1u8).to_u64()
+        let s: u64 = (st.second - 1u8).to_u64()
+        let t: u64 = (st.third - 1u8).to_u64()
+        st.first = 0u8
+        st.second = 0u8
+        st.third = 0u8
+        if b >= 0x30u8 && b <= 0x39u8 {
+            let fourth: u64 = (b - 0x30u8).to_u64()
+            let pointer: u64 = f * 12600u64 + s * 1260u64 + t * 10u64 + fourth
+            if pointer <= 39419u64 {
+                let bmp: u16 = if pointer == 7457u64 {
+                    0xE7C7u16
+                } else {
+                    tbl_map_ranges(GB18030_RANGE_POINTERS, GB18030_RANGE_OFFSETS, pointer.to_u16())
+                }
+                std.text.push_scalar(mut out, bmp.to_u32())
+                return false
+            } else if pointer >= 189000u64 && pointer <= 1237575u64 {
+                std.text.push_scalar(mut out, (pointer - (189000u64 - 0x10000u64)).to_u32())
+                return false
+            } else {
+                std.text.push_scalar(mut out, 0xFFFDu32)
+                return true
+            }
+        }
+        // Invalid fourth byte: emit U+FFFD for `first`, replay `second`, `third`, and `b`.
+        std.text.push_scalar(mut out, 0xFFFDu32)
+        replay.push((s + 0x30u64).to_u8())
+        replay.push((t + 0x81u64).to_u8())
+        replay.push(b)
+        return true
+    }
+    if st.second != 0u8 {
+        if b >= 0x81u8 && b <= 0xFEu8 {
+            st.third = (b - 0x81u8) + 1u8
+            return false
+        }
+        let s_raw: u8 = (st.second - 1u8) + 0x30u8
+        st.first = 0u8
+        st.second = 0u8
+        std.text.push_scalar(mut out, 0xFFFDu32)
+        replay.push(s_raw)
+        replay.push(b)
+        return true
+    }
+    if st.first != 0u8 {
+        if b >= 0x30u8 && b <= 0x39u8 {
+            st.second = (b - 0x30u8) + 1u8
+            return false
+        }
+        let f_off: u8 = st.first - 1u8
+        st.first = 0u8
+        match gb18030_decode_two(f_off, b, mut out) {
+            .Some(_) => return false,
+            .None => {
+                std.text.push_scalar(mut out, 0xFFFDu32)
+                if b < 0x80u8 {
+                    replay.push(b)
+                }
+                return true
+            },
+        }
+    }
+    if b < 0x80u8 {
+        out.push_byte(b)
+        return false
+    }
+    if b == 0x80u8 {
+        std.text.push_scalar(mut out, 0x20ACu32)
+        return false
+    }
+    if b >= 0x81u8 && b <= 0xFEu8 {
+        st.first = (b - 0x81u8) + 1u8
+        return false
+    }
+    std.text.push_scalar(mut out, 0xFFFDu32)
+    true
+}
+
+priv fn gb18030_decode_chunk(mut st: Gb18030State, src: [u8], is_last: bool, mut out: str) -> bool {
+    let had_errors: bool = false
+    let replay: Vec<u8> = []
+    for i in 0u64..src.len {
+        let b: u8 = src[i]
+        if gb18030_step_byte(mut st, b, mut out, mut replay) {
+            had_errors = true
+        }
+        while !replay.is_empty() {
+            let pending: Vec<u8> = std.mem.take(mut replay)
+            for j in 0u64..pending.len() {
+                if gb18030_step_byte(mut st, pending[j], mut out, mut replay) {
+                    had_errors = true
+                }
+            }
+        }
+    }
+    if is_last && (st.first != 0u8 || st.second != 0u8 || st.third != 0u8) {
+        st.first = 0u8
+        st.second = 0u8
+        st.third = 0u8
+        std.text.push_scalar(mut out, 0xFFFDu32)
+        had_errors = true
+    }
+    had_errors
+}
+
+priv fn gbk_encode_non_unified(bmp: u16) -> Option<(u8, u8)> {
+    if (bmp >= 0x2014u16 && bmp <= 0x3017u16) || (bmp >= 0xFF04u16 && bmp <= 0xFFE1u16) {
+        if tbl_find_range(GB2312_SYMBOLS, 0u64, tbl_len(GB2312_SYMBOLS), bmp) is .Some(pos) {
+            return .Some((0xA1u8, (pos + 0xA1u64).to_u8()))
+        }
+    }
+    if bmp >= 0x3400u16 && bmp < 0x4E00u16 {
+        if tbl_find_range(GBK_BOTTOM, 21u64, 100u64, bmp) is .Some(pos) {
+            let t: u64 = pos + (if pos < (0x3Fu64 - 16u64) { 0x40u64 + 16u64 } else { 0x41u64 + 16u64 })
+            return .Some((0xFEu8, t.to_u8()))
+        }
+    }
+    if bmp >= 0xF900u16 && bmp < 0xFB00u16 {
+        if tbl_find_range(GBK_BOTTOM, 0u64, 21u64, bmp) is .Some(pos) {
+            if pos < 5u64 {
+                return .Some((0xFDu8, (pos + (190u64 - 94u64 - 5u64 + 0x41u64)).to_u8()))
+            }
+            return .Some((0xFEu8, (pos + (0x40u64 - 5u64)).to_u8()))
+        }
+    }
+    if bmp < 0x02CAu16 {
+        if bmp >= 0x00E0u16 && bmp < 0x0262u16 && bmp != 0x00F7u16 {
+            if tbl_find_range(GB2312_PINYIN, 0u64, tbl_len(GB2312_PINYIN), bmp) is .Some(pos) {
+                return .Some((0xA8u8, (pos + 0xA1u64).to_u8()))
+            }
+        } else if (bmp >= 0x00A4u16 && bmp <= 0x00F7u16) || (bmp >= 0x02C7u16 && bmp <= 0x02C9u16) {
+            if tbl_find_range(GB2312_SYMBOLS, 3u64, 0xACu64 - 0x60u64, bmp) is .Some(pos) {
+                return .Some((0xA1u8, (pos + 0xA1u64 + 3u64).to_u8()))
+            }
+        }
+        return .None
+    }
+    if bmp >= 0xE78Du16 && bmp <= 0xE864u16 {
+        if tbl_find_range(GB18030_2022_OVERRIDE_PUA, 0u64, tbl_len(GB18030_2022_OVERRIDE_PUA), bmp) is .Some(pos) {
+            let pair: u16 = tbl_u16(GB18030_2022_OVERRIDE_PAIRS, pos)
+            return .Some(((pair >> 8u16).to_u8(), (pair & 0xFFu16).to_u8()))
+        }
+    } else if bmp >= 0xFE17u16 {
+        if tbl_find_range(GB2312_SYMBOLS_AFTER_GREEK, 0u64, tbl_len(GB2312_SYMBOLS_AFTER_GREEK), bmp) is .Some(pos) {
+            return .Some((0xA6u8, (pos + (0x9Fu64 - 0x60u64 + 0xA1u64)).to_u8()))
+        }
+    } else if bmp == 0x1E3Fu16 {
+        return .Some((0xA8u8, (0x7Bu64 - 0x60u64 + 0xA1u64).to_u8()))
+    } else if bmp >= 0xA000u16 && bmp < 0xD800u16 {
+        return .None
+    }
+    if tbl_map_unsorted_ranges(GB2312_OTHER_UNSORTED_OFFSETS, GB2312_OTHER_POINTERS, bmp) is .Some(other_ptr) {
+        let p: u64 = other_ptr.to_u64()
+        return .Some(((0xA2u64 + p / 94u64).to_u8(), (0xA1u64 + p % 94u64).to_u8()))
+    }
+    if bmp >= 0x02DAu16 && bmp < 0x2010u16 {
+        return .None
+    }
+    if tbl_map_unsorted_ranges(GBK_OTHER_UNSORTED_OFFSETS, GBK_OTHER_POINTERS, bmp) is .Some(other_ptr) {
+        let p: u64 = other_ptr.to_u64()
+        let ol: u64 = p / 96u64
+        let ot: u64 = p % 96u64
+        let off: u64 = if ot < 0x3Fu64 { 0x40u64 } else { 0x41u64 }
+        return .Some(((ol + 0xA1u64).to_u8(), (ot + off).to_u8()))
+    }
+    if (bmp >= 0x2E81u16 && bmp <= 0x2ECAu16) || (bmp >= 0x9FB4u16 && bmp <= 0x9FBBu16) || (bmp >= 0xE816u16 && bmp <= 0xE855u16) {
+        if tbl_find_range(GBK_BOTTOM, 21u64, tbl_len(GBK_BOTTOM), bmp) is .Some(pos) {
+            let trail: u64 = pos + 16u64
+            let off: u64 = if trail < 0x3Fu64 { 0x40u64 } else { 0x41u64 }
+            return .Some((0xFEu8, (trail + off).to_u8()))
+        }
+    }
+    if bmp >= 0xE234u16 && bmp <= 0xE4C5u16 {
+        let d: u64 = (bmp - 0xE234u16).to_u64()
+        return .Some(((0x81u64 + 0x77u64 + d / 94u64).to_u8(), (0xA1u64 + d % 94u64).to_u8()))
+    }
+    if bmp >= 0xE810u16 && bmp < 0xE815u16 {
+        return .Some(((0x81u64 + 0x56u64).to_u8(), (0xFFu64 - 5u64 + (bmp - 0xE810u16).to_u64()).to_u8()))
+    }
+    .None
+}
+
+priv fn gbk_encode_hanzi(bmp: u16) -> (u8, u8) {
+    let l1_end: u64 = 94u64 * (0xD8u64 - 0xB0u64) - 5u64
+    if tbl_find_range(GB2312_HANZI, 0u64, l1_end, bmp) is .Some(hp) {
+        return (((hp / 94u64) + 0xB0u64).to_u8(), ((hp % 94u64) + 0xA1u64).to_u8())
+    }
+    let l2_start: u64 = 94u64 * (0xD8u64 - 0xB0u64)
+    if tbl_find_range(GB2312_HANZI, l2_start, tbl_len(GB2312_HANZI), bmp) is .Some(hp) {
+        return (((hp / 94u64) + 0xD8u64).to_u8(), ((hp % 94u64) + 0xA1u64).to_u8())
+    }
+    if bmp < 0x72DCu16 {
+        let ptr: u64 = tbl_map_ranges(GBK_TOP_IDEOGRAPH_OFFSETS, GBK_TOP_IDEOGRAPH_POINTERS, bmp).to_u64()
+        let lead: u64 = (ptr / 190u64) + 0x81u64
+        let trail: u64 = ptr % 190u64
+        let off: u64 = if trail < 0x3Fu64 { 0x40u64 } else { 0x41u64 }
+        (lead.to_u8(), (trail + off).to_u8())
+    } else {
+        let ptr: u64 = tbl_map_ranges(GBK_LEFT_IDEOGRAPH_OFFSETS, GBK_LEFT_IDEOGRAPH_POINTERS, bmp).to_u64()
+        let lead: u64 = (ptr / 96u64) + (0x81u64 + 0x29u64)
+        let trail: u64 = ptr % 96u64
+        let off: u64 = if trail < 0x3Fu64 { 0x40u64 } else { 0x41u64 }
+        (lead.to_u8(), (trail + off).to_u8())
+    }
+}
+
+priv fn push_gb18030_four(mut out: std.bytes.Bytes, range_pointer: u64) {
+    let first: u64 = range_pointer / 12600u64
+    let rem1: u64 = range_pointer % 12600u64
+    let second: u64 = rem1 / 1260u64
+    let rem2: u64 = rem1 % 1260u64
+    let third: u64 = rem2 / 10u64
+    let fourth: u64 = rem2 % 10u64
+    out.push_byte((first + 0x81u64).to_u8())
+    out.push_byte((second + 0x30u64).to_u8())
+    out.push_byte((third + 0x81u64).to_u8())
+    out.push_byte((fourth + 0x30u64).to_u8())
+}
+
+priv fn gb18030_encode(s: str, extended: bool, html_fallback: bool) -> EncodeResult {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    let had_unmappable: bool = false
+    for ch in s.chars() {
+        let cp: u32 = ch
+        if cp < 0x80u32 {
+            out.push_byte(cp.to_u8())
+        } else if cp > 0xFFFFu32 {
+            if extended {
+                push_gb18030_four(mut out, cp.to_u64() - 0x10000u64 + 189000u64)
+            } else {
+                had_unmappable = true
+                if html_fallback { push_html_ncr(mut out, cp) } else { out.push_byte(63u8) }
+            }
+        } else {
+            let bmp: u16 = cp.to_u16()
+            if bmp >= 0x4E00u16 && bmp <= 0x9FA5u16 {
+                let (l, t) = gbk_encode_hanzi(bmp)
+                out.push_byte(l)
+                out.push_byte(t)
+            } else if bmp == 0xE5E5u16 {
+                had_unmappable = true
+                if html_fallback { push_html_ncr(mut out, cp) } else { out.push_byte(63u8) }
+            } else if bmp == 0x20ACu16 && !extended {
+                out.push_byte(0x80u8)
+            } else {
+                match gbk_encode_non_unified(bmp) {
+                    .Some((l, t)) => { out.push_byte(l); out.push_byte(t) },
+                    .None => {
+                        if extended {
+                            let rp: u64 = if bmp == 0xE7C7u16 {
+                                7457u64
+                            } else {
+                                tbl_map_ranges(GB18030_RANGE_OFFSETS, GB18030_RANGE_POINTERS, bmp).to_u64()
+                            }
+                            push_gb18030_four(mut out, rp)
+                        } else {
+                            had_unmappable = true
+                            if html_fallback { push_html_ncr(mut out, cp) } else { out.push_byte(63u8) }
+                        }
+                    },
+                }
+            }
+        }
+    }
+    EncodeResult {
+        bytes: std.bytes.Bytes.into_vec(move out),
+        encoding: if extended { .Gb18030 } else { .Gbk },
+        had_unmappable,
+    }
+}
+
+// ============================================================================
+// Big5 (streaming decoder + encoder)
+// ============================================================================
+
+priv fn big5_decode_chunk(mut st: LeadState, src: [u8], is_last: bool, mut out: str) -> bool {
+    let had_errors: bool = false
+    let i: u64 = 0u64
+    let n: u64 = src.len
+    while i < n {
+        let b: u8 = src[i]
+        if !st.has_lead {
+            if b < 0x80u8 {
+                out.push_byte(b)
+                i += 1u64
+            } else if b >= 0x81u8 && b <= 0xFEu8 {
+                st.has_lead = true
+                st.lead_minus_offset = b - 0x81u8
+                i += 1u64
+            } else {
+                std.text.push_scalar(mut out, 0xFFFDu32)
+                had_errors = true
+                i += 1u64
+            }
+        } else {
+            let lead_off: u8 = st.lead_minus_offset
+            st.has_lead = false
+            let trail_opt: Option<u64> = if b >= 0x40u8 && b <= 0x7Eu8 {
+                .Some((b - 0x40u8).to_u64())
+            } else if b >= 0xA1u8 && b <= 0xFEu8 {
+                .Some((b - 0x62u8).to_u64())
+            } else {
+                .None
+            }
+            match trail_opt {
+                .None => {
+                    std.text.push_scalar(mut out, 0xFFFDu32)
+                    had_errors = true
+                    if b >= 0x80u8 { i += 1u64 }
+                },
+                .Some(trail_off) => {
+                    let pointer: u64 = lead_off.to_u64() * 157u64 + trail_off
+                    let low_bits: u16 = if pointer >= 942u64 { big5_low_bits(pointer - 942u64) } else { 0u16 }
+                    if low_bits == 0u16 {
+                        if pointer == 1133u64 {
+                            std.text.push_scalar(mut out, 0x00CAu32)
+                            std.text.push_scalar(mut out, 0x0304u32)
+                            i += 1u64
+                        } else if pointer == 1135u64 {
+                            std.text.push_scalar(mut out, 0x00CAu32)
+                            std.text.push_scalar(mut out, 0x030Cu32)
+                            i += 1u64
+                        } else if pointer == 1164u64 {
+                            std.text.push_scalar(mut out, 0x00EAu32)
+                            std.text.push_scalar(mut out, 0x0304u32)
+                            i += 1u64
+                        } else if pointer == 1166u64 {
+                            std.text.push_scalar(mut out, 0x00EAu32)
+                            std.text.push_scalar(mut out, 0x030Cu32)
+                            i += 1u64
+                        } else {
+                            std.text.push_scalar(mut out, 0xFFFDu32)
+                            had_errors = true
+                            if b >= 0x80u8 { i += 1u64 }
+                        }
+                    } else if big5_is_astral(pointer - 942u64) {
+                        std.text.push_scalar(mut out, low_bits.to_u32() | 0x20000u32)
+                        i += 1u64
+                    } else {
+                        std.text.push_scalar(mut out, low_bits.to_u32())
+                        i += 1u64
+                    }
+                },
+            }
+        }
+    }
+    if is_last && st.has_lead {
+        st.has_lead = false
+        std.text.push_scalar(mut out, 0xFFFDu32)
+        had_errors = true
+    }
+    had_errors
+}
+
+priv fn big5_ptr_to_bytes(pointer: u64) -> (u8, u8) {
+    let lead: u64 = pointer / 157u64 + 0x81u64
+    let rem: u64 = pointer % 157u64
+    let trail: u64 = if rem < 0x3Fu64 { rem + 0x40u64 } else { rem + 0x62u64 }
+    (lead.to_u8(), trail.to_u8())
+}
+
+priv fn big5_encode_bmp(bmp: u16) -> Option<(u8, u8)> {
+    if bmp >= 0x4E00u16 && bmp <= 0x9FB1u16 {
+        if tbl_find_range(BIG5_LOW_BITS, 5495u64 - 942u64, 10951u64 - 942u64, bmp) is .Some(hp) {
+            let lead: u64 = hp / 157u64 + 0xA4u64
+            let rem: u64 = hp % 157u64
+            let trail: u64 = if rem < 0x3Fu64 { rem + 0x40u64 } else { rem + 0x62u64 }
+            return .Some((lead.to_u8(), trail.to_u8()))
+        }
+        if bmp == 0x4E5Au16 { return .Some((0xC8u8, 0x7Bu8)) }
+        if bmp == 0x5202u16 { return .Some((0xC8u8, 0x7Du8)) }
+        if bmp == 0x9FB0u16 { return .Some((0xC8u8, 0xA1u8)) }
+        if bmp == 0x5188u16 { return .Some((0xC8u8, 0xA2u8)) }
+        if bmp == 0x9FB1u16 { return .Some((0xC8u8, 0xA3u8)) }
+    }
+    if tbl_find_range(BIG5_LOW_BITS, 18963u64 - 942u64, 18992u64 - 942u64, bmp) is .Some(pos) {
+        return .Some(big5_ptr_to_bytes(pos + 18963u64))
+    }
+    if bmp == 0x4491u16 {
+        return .Some(big5_ptr_to_bytes(11209u64))
+    }
+    if tbl_find_range(BIG5_LOW_BITS, 5024u64 - 942u64, 5466u64 - 942u64, bmp) is .Some(pos) {
+        return .Some(big5_ptr_to_bytes(pos + 5024u64))
+    }
+    if tbl_find_range(BIG5_LOW_BITS, 10896u64 - 942u64, 11205u64 - 942u64, bmp) is .Some(pos) {
+        return .Some(big5_ptr_to_bytes(pos + 10896u64))
+    }
+    if tbl_find_range(BIG5_LOW_BITS, 11254u64 - 942u64, 18963u64 - 942u64, bmp) is .Some(pos) {
+        return .Some(big5_ptr_to_bytes(pos + 11254u64))
+    }
+    let total: u64 = tbl_len(BIG5_LOW_BITS)
+    for idx in (18996u64 - 942u64)..total {
+        if tbl_u16(BIG5_LOW_BITS, idx) == bmp && !big5_is_astral(idx) {
+            return .Some(big5_ptr_to_bytes(idx + 942u64))
+        }
+    }
+    .None
+}
+
+priv fn big5_encode_astral(cp: u32) -> Option<(u8, u8)> {
+    if cp < 0x2008Au32 || cp > 0x2F8A6u32 {
+        return .None
+    }
+    let low_bits: u16 = (cp & 0xFFFFu32).to_u16()
+    let rebased_opt: Option<u64> = if low_bits == 0x00CCu16 {
+        .Some(11205u64 - 942u64)
+    } else if low_bits == 0x008Au16 {
+        .Some(11207u64 - 942u64)
+    } else if low_bits == 0x7607u16 {
+        .Some(11213u64 - 942u64)
+    } else {
+        let total: u64 = tbl_len(BIG5_LOW_BITS) - 1u64
+        let found: Option<u64> = .None
+        for idx in (18997u64 - 942u64)..total {
+            if tbl_u16(BIG5_LOW_BITS, idx) == low_bits && big5_is_astral(idx) {
+                found = .Some(idx)
+                break
+            }
+        }
+        found
+    }
+    match rebased_opt {
+        .Some(rp) => {
+            let lead: u64 = rp / 157u64 + 0x87u64
+            let rem: u64 = rp % 157u64
+            let trail: u64 = if rem < 0x3Fu64 { rem + 0x40u64 } else { rem + 0x62u64 }
+            .Some((lead.to_u8(), trail.to_u8()))
+        },
+        .None => .None,
+    }
+}
+
+priv fn big5_encode(s: str, html_fallback: bool) -> EncodeResult {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    let had_unmappable: bool = false
+    for ch in s.chars() {
+        let cp: u32 = ch
+        if cp < 0x80u32 {
+            out.push_byte(cp.to_u8())
+        } else if cp <= 0xFFFFu32 {
+            match big5_encode_bmp(cp.to_u16()) {
+                .Some((l, t)) => { out.push_byte(l); out.push_byte(t) },
+                .None => {
+                    had_unmappable = true
+                    if html_fallback { push_html_ncr(mut out, cp) } else { out.push_byte(63u8) }
+                },
+            }
+        } else {
+            match big5_encode_astral(cp) {
+                .Some((l, t)) => { out.push_byte(l); out.push_byte(t) },
+                .None => {
+                    had_unmappable = true
+                    if html_fallback { push_html_ncr(mut out, cp) } else { out.push_byte(63u8) }
+                },
+            }
+        }
+    }
+    EncodeResult {
+        bytes: std.bytes.Bytes.into_vec(move out),
+        encoding: .Big5,
+        had_unmappable,
+    }
+}
+
+// ============================================================================
+// EUC-KR / CP949 (streaming decoder + encoder)
+// ============================================================================
+
+priv fn euc_kr_decode_chunk(mut st: LeadState, src: [u8], is_last: bool, mut out: str) -> bool {
+    let had_errors: bool = false
+    let i: u64 = 0u64
+    let n: u64 = src.len
+    while i < n {
+        let b: u8 = src[i]
+        if !st.has_lead {
+            if b < 0x80u8 {
+                out.push_byte(b)
+                i += 1u64
+            } else if b >= 0x81u8 && b <= 0xFEu8 {
+                st.has_lead = true
+                st.lead_minus_offset = b - 0x81u8
+                i += 1u64
+            } else {
+                std.text.push_scalar(mut out, 0xFFFDu32)
+                had_errors = true
+                i += 1u64
+            }
+        } else {
+            let lead_off: u8 = st.lead_minus_offset
+            st.has_lead = false
+            if lead_off >= 0x20u8 {
+                if b >= 0xA1u8 && b <= 0xFEu8 {
+                    let trail_off: u64 = (b - 0xA1u8).to_u64()
+                    let ksx_ptr: u64 = (lead_off - 0x20u8).to_u64() * 94u64 + trail_off
+                    let hangul_base: u64 = (0x2Fu64 - 0x20u64) * 94u64
+                    let hanja_base: u64 = (0x49u64 - 0x20u64) * 94u64
+                    let decoded_opt: Option<u16> = if ksx_ptr >= hangul_base && (ksx_ptr - hangul_base) < tbl_len(KSX1001_HANGUL) {
+                        .Some(tbl_u16(KSX1001_HANGUL, ksx_ptr - hangul_base))
+                    } else if ksx_ptr < tbl_len(KSX1001_SYMBOLS) {
+                        .Some(tbl_u16(KSX1001_SYMBOLS, ksx_ptr))
+                    } else if ksx_ptr >= hanja_base && (ksx_ptr - hanja_base) < tbl_len(KSX1001_HANJA) {
+                        .Some(tbl_u16(KSX1001_HANJA, ksx_ptr - hanja_base))
+                    } else if lead_off == 0x27u8 && trail_off < tbl_len(KSX1001_UPPERCASE) {
+                        let v: u16 = tbl_u16(KSX1001_UPPERCASE, trail_off)
+                        if v == 0u16 { .None } else { .Some(v) }
+                    } else if lead_off == 0x28u8 && trail_off < tbl_len(KSX1001_LOWERCASE) {
+                        .Some(tbl_u16(KSX1001_LOWERCASE, trail_off))
+                    } else if lead_off == 0x25u8 && trail_off < tbl_len(KSX1001_BOX) {
+                        .Some(tbl_u16(KSX1001_BOX, trail_off))
+                    } else if ksx_ptr >= 188u64 && (ksx_ptr - 188u64) < 0x039Fu64 {
+                        let bmp: u16 = tbl_map_ranges_n(KSX1001_OTHER_POINTERS, tbl_len(KSX1001_OTHER_POINTERS) - 1u64, KSX1001_OTHER_UNSORTED_OFFSETS, (ksx_ptr - 188u64).to_u16())
+                        if bmp < 0x80u16 { .None } else { .Some(bmp) }
+                    } else {
+                        .None
+                    }
+                    match decoded_opt {
+                        .Some(bmp) => std.text.push_scalar(mut out, bmp.to_u32()),
+                        .None => {
+                            std.text.push_scalar(mut out, 0xFFFDu32)
+                            had_errors = true
+                        },
+                    }
+                    i += 1u64
+                } else {
+                    // Extension range to the left of KS X 1001
+                    let left_trail_opt: Option<u64> = if b >= 0x81u8 && b <= 0xA0u8 {
+                        .Some((b - (12u8 + 0x41u8)).to_u64())
+                    } else if b >= 0x61u8 && b <= 0x7Au8 {
+                        .Some((b - (6u8 + 0x41u8)).to_u64())
+                    } else if b >= 0x41u8 && b <= 0x5Au8 {
+                        .Some((b - 0x41u8).to_u64())
+                    } else {
+                        .None
+                    }
+                    match left_trail_opt {
+                        .Some(lt) => {
+                            let left_ptr: u64 = (lead_off - 0x20u8).to_u64() * 84u64 + lt
+                            if left_ptr < ((0x45u64 - 0x20u64) * 84u64 + 0x12u64) {
+                                let bmp: u16 = tbl_map_ranges(CP949_LEFT_HANGUL_POINTERS, CP949_LEFT_HANGUL_OFFSETS, left_ptr.to_u16())
+                                std.text.push_scalar(mut out, bmp.to_u32())
+                                i += 1u64
+                            } else {
+                                std.text.push_scalar(mut out, 0xFFFDu32)
+                                had_errors = true
+                                if b >= 0x80u8 { i += 1u64 }
+                            }
+                        },
+                        .None => {
+                            std.text.push_scalar(mut out, 0xFFFDu32)
+                            had_errors = true
+                            if b >= 0x80u8 { i += 1u64 }
+                        },
+                    }
+                }
+            } else {
+                // Extension range above KS X 1001 (lead_off < 0x20)
+                let top_trail_opt: Option<u64> = if b >= 0x81u8 && b <= 0xFEu8 {
+                    .Some((b - (12u8 + 0x41u8)).to_u64())
+                } else if b >= 0x61u8 && b <= 0x7Au8 {
+                    .Some((b - (6u8 + 0x41u8)).to_u64())
+                } else if b >= 0x41u8 && b <= 0x5Au8 {
+                    .Some((b - 0x41u8).to_u64())
+                } else {
+                    .None
+                }
+                match top_trail_opt {
+                    .Some(tt) => {
+                        let top_ptr: u64 = lead_off.to_u64() * 178u64 + tt
+                        let bmp: u16 = tbl_map_ranges(CP949_TOP_HANGUL_POINTERS, CP949_TOP_HANGUL_OFFSETS, top_ptr.to_u16())
+                        std.text.push_scalar(mut out, bmp.to_u32())
+                        i += 1u64
+                    },
+                    .None => {
+                        std.text.push_scalar(mut out, 0xFFFDu32)
+                        had_errors = true
+                        if b >= 0x80u8 { i += 1u64 }
+                    },
+                }
+            }
+        }
+    }
+    if is_last && st.has_lead {
+        st.has_lead = false
+        std.text.push_scalar(mut out, 0xFFFDu32)
+        had_errors = true
+    }
+    had_errors
+}
+
+priv fn euc_kr_encode_hangul(bmp: u16) -> (u8, u8) {
+    if tbl_bsearch(KSX1001_HANGUL, bmp) is .Some(kp) {
+        return (((kp / 94u64) + 0xB0u64).to_u8(), ((kp % 94u64) + 0xA1u64).to_u8())
+    }
+    let (lead, cp949_trail): (u64, u64) = if bmp < 0xC8A5u16 {
+        let tp: u64 = tbl_map_ranges(CP949_TOP_HANGUL_OFFSETS, CP949_TOP_HANGUL_POINTERS, bmp).to_u64()
+        ((tp / 178u64) + 0x81u64, tp % 178u64)
+    } else {
+        let lp: u64 = tbl_map_ranges(CP949_LEFT_HANGUL_OFFSETS, CP949_LEFT_HANGUL_POINTERS, bmp).to_u64()
+        ((lp / 84u64) + 0xA1u64, lp % 84u64)
+    }
+    let off: u64 = if cp949_trail >= (0x40u64 - 12u64) {
+        0x41u64 + 12u64
+    } else if cp949_trail >= (0x20u64 - 6u64) {
+        0x41u64 + 6u64
+    } else {
+        0x41u64
+    }
+    (lead.to_u8(), (cp949_trail + off).to_u8())
+}
+
+priv fn euc_kr_encode_misc(bmp: u16) -> Option<(u8, u8)> {
+    if bmp >= 0x3000u16 && bmp <= 0x3015u16 {
+        if tbl_find_range(KSX1001_SYMBOLS, 0u64, 0xABu64 - 0x60u64, bmp) is .Some(pos) {
+            return .Some((0xA1u8, (pos + 0xA1u64).to_u8()))
+        }
+    }
+    if tbl_map_unsorted_ranges(KSX1001_OTHER_UNSORTED_OFFSETS, KSX1001_OTHER_POINTERS, bmp) is .Some(op) {
+        let p: u64 = op.to_u64()
+        return .Some((((p / 94u64) + 0xA3u64).to_u8(), ((p % 94u64) + 0xA1u64).to_u8()))
+    }
+    if bmp >= 0x00AAu16 && bmp < 0x0168u16 {
+        if tbl_find_range(KSX1001_LOWERCASE, 0u64, tbl_len(KSX1001_LOWERCASE), bmp) is .Some(pos) {
+            return .Some((0xA9u8, (pos + 0xA1u64).to_u8()))
+        }
+        if tbl_find_range(KSX1001_UPPERCASE, 0u64, tbl_len(KSX1001_UPPERCASE), bmp) is .Some(pos) {
+            return .Some((0xA8u8, (pos + 0xA1u64).to_u8()))
+        }
+    } else if bmp >= 0x2500u16 && bmp < 0x254Cu16 {
+        if tbl_find_range(KSX1001_BOX, 0u64, tbl_len(KSX1001_BOX), bmp) is .Some(pos) {
+            return .Some((0xA6u8, (pos + 0xA1u64).to_u8()))
+        }
+    }
+    if (bmp >= 0x2015u16 && bmp <= 0x266Du16)
+        || (bmp >= 0x321Cu16 && bmp <= 0x33D8u16)
+        || (bmp >= 0xFF3Cu16 && bmp <= 0xFFE5u16)
+        || (bmp >= 0x00A1u16 && bmp <= 0x00F7u16)
+        || (bmp >= 0x02C7u16 && bmp <= 0x02DDu16)
+    {
+        if tbl_find_range(KSX1001_SYMBOLS, 3u64, tbl_len(KSX1001_SYMBOLS), bmp) is .Some(pos) {
+            if pos < (94u64 - 3u64) {
+                return .Some((0xA1u8, (pos + 0xA1u64 + 3u64).to_u8()))
+            }
+            return .Some((0xA2u8, (pos - (94u64 - 3u64) + 0xA1u64).to_u8()))
+        }
+    }
+    .None
+}
+
+priv fn euc_kr_encode(s: str, html_fallback: bool) -> EncodeResult {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    let had_unmappable: bool = false
+    for ch in s.chars() {
+        let cp: u32 = ch
+        if cp < 0x80u32 {
+            out.push_byte(cp.to_u8())
+        } else if cp > 0xFFFFu32 {
+            had_unmappable = true
+            if html_fallback { push_html_ncr(mut out, cp) } else { out.push_byte(63u8) }
+        } else {
+            let bmp: u16 = cp.to_u16()
+            if bmp >= 0xAC00u16 && bmp <= 0xD7A3u16 {
+                let (l, t) = euc_kr_encode_hangul(bmp)
+                out.push_byte(l)
+                out.push_byte(t)
+            } else if bmp >= 0x33DEu16 && bmp < 0xFF01u16 {
+                if (bmp >= 0x4E00u16 && bmp < 0x9F9Du16) || (bmp >= 0xF900u16 && bmp < 0xFA0Cu16) {
+                    match tbl_find_range(KSX1001_HANJA, 0u64, tbl_len(KSX1001_HANJA), bmp) {
+                        .Some(hp) => {
+                            out.push_byte(((hp / 94u64) + 0xCAu64).to_u8())
+                            out.push_byte(((hp % 94u64) + 0xA1u64).to_u8())
+                        },
+                        .None => {
+                            had_unmappable = true
+                            if html_fallback { push_html_ncr(mut out, cp) } else { out.push_byte(63u8) }
+                        },
+                    }
+                } else {
+                    had_unmappable = true
+                    if html_fallback { push_html_ncr(mut out, cp) } else { out.push_byte(63u8) }
+                }
+            } else {
+                match euc_kr_encode_misc(bmp) {
+                    .Some((l, t)) => { out.push_byte(l); out.push_byte(t) },
+                    .None => {
+                        had_unmappable = true
+                        if html_fallback { push_html_ncr(mut out, cp) } else { out.push_byte(63u8) }
+                    },
+                }
+            }
+        }
+    }
+    EncodeResult {
+        bytes: std.bytes.Bytes.into_vec(move out),
+        encoding: .EucKr,
+        had_unmappable,
+    }
+}

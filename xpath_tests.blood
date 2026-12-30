@@ -1,0 +1,282 @@
+// Comprehensive test suite for `xml_encoding.xml_dom` XPath 1.0 engine + Brazilian NF-e/NFS-e scenarios.
+namespace xml_encoding.xml_dom
+
+priv const SAMPLE_CATALOG: str = """
+<store name="Nerd">
+  <!-- featured items -->
+  <section id="s1">
+    <item id="10" active="true" cat="tech">
+      <name>  Teclado   Mecânico  </name>
+      <price>250.50</price>
+      <tag>usb</tag>
+      <tag>rgb</tag>
+    </item>
+    <item id="42" active="true" cat="tech">
+      <name>Mouse Gamer</name>
+      <price>120.00</price>
+      <tag>wireless</tag>
+    </item>
+    <item id="99" cat="book">
+      <name>Compiladores</name>
+      <price>89.50</price>
+    </item>
+  </section>
+</store>
+"""
+
+test "XPath 1.0 paths, wildcards, attributes, text(), and relative queries" {
+    let doc: Document = Document.parse(SAMPLE_CATALOG)?
+
+    assert doc.xpath_strings("/store/@name")? == ["Nerd"]
+    assert doc.xpath_strings("/store/section/item/name/text()")? == [
+        "  Teclado   Mecânico  ",
+        "Mouse Gamer",
+        "Compiladores",
+    ]
+    assert doc.xpath_strings("//item/@id")? == ["10", "42", "99"]
+    assert doc.xpath_strings("/store/*/*/@cat")? == ["tech", "tech", "book"]
+    assert doc.xpath_strings("//comment()")? == [" featured items "]
+
+    // Relative path from an element Node
+    let sec_ids: Vec<NodeId> = doc.xpath_nodes("//section")?
+    assert sec_ids.len() == 1u64
+    let sec: Node = doc.get_node(sec_ids[0u64]) ?? doc.root_element()
+    let rel: XPathValue = sec.xpath("item[@id='42']/name/text()")?
+    assert rel.to_string_value(doc) == "Mouse Gamer"
+}
+
+test "XPath 1.0 predicates: positional, last(), boolean, comparisons, chained, and union" {
+    let doc: Document = Document.parse(SAMPLE_CATALOG)?
+
+    assert doc.xpath_string("//item[1]/@id")? == "10"
+    assert doc.xpath_string("//item[last()]/@id")? == "99"
+    assert doc.xpath_string("//item[last() - 1]/@id")? == "42"
+    assert doc.xpath_string("//item[@id='42' and @active]/name/text()")? == "Mouse Gamer"
+    assert doc.xpath_strings("//item[@cat='tech' and @active]/@id")? == ["10", "42"]
+    assert doc.xpath_string("//item[@cat='tech'][2]/@id")? == "42"
+    assert doc.xpath_strings("//item[not(@active)]/@id")? == ["99"]
+    assert doc.xpath_strings("//item[price > 100]/@id")? == ["10", "42"]
+    assert doc.xpath_strings("//item[price <= 120]/@id")? == ["42", "99"]
+    assert doc.xpath_strings("//item[count(tag) >= 2]/@id")? == ["10"]
+
+    // Union `|` deduplicates and preserves document order
+    assert doc.xpath_strings("//item[@id='99']/@id | //item[@id='10']/@id | //item[@id='99']/@id")? == ["10", "99"]
+
+    // Parenthesized filter `(//tag)[last()]` vs `//tag[last()]`
+    assert doc.xpath_strings("//tag[1]/text()")? == ["usb", "wireless"]
+    assert doc.xpath_strings("(//tag)[1]/text()")? == ["usb"]
+    assert doc.xpath_strings("(//tag)[last()]/text()")? == ["wireless"]
+}
+
+test "XPath 1.0 axes: self, parent, .., ancestor, following-sibling, preceding-sibling" {
+    let doc: Document = Document.parse(SAMPLE_CATALOG)?
+
+    // `..` and `parent::`
+    assert doc.xpath_string("//item[@id='42']/../@id")? == "s1"
+    assert doc.xpath_string("//item[@id='42']/parent::section/@id")? == "s1"
+    assert doc.xpath_string("//item[@id='42']/./@cat")? == "tech"
+
+    // `following-sibling::` and `preceding-sibling::` (reverse axis proximity order!)
+    assert doc.xpath_string("//item[@id='42']/following-sibling::item[1]/@id")? == "99"
+    assert doc.xpath_string("//item[@id='99']/preceding-sibling::item[1]/@id")? == "42"
+    assert doc.xpath_string("//item[@id='99']/preceding-sibling::item[2]/@id")? == "10"
+    assert doc.xpath_strings("//item[@id='10']/following-sibling::item/@id")? == ["42", "99"]
+
+    // `ancestor::`
+    assert doc.xpath_strings("//item[@id='42']/ancestor::*/@id | //item[@id='42']/ancestor::store/@name")? == ["Nerd", "s1"]
+}
+
+test "XPath 1.0 standard functions: string, numeric, boolean, and node-set" {
+    let doc: Document = Document.parse(SAMPLE_CATALOG)?
+
+    assert doc.xpath_number("count(//item)")? == 3.0
+    assert doc.xpath_number("sum(//price)")? == 460.0
+    assert doc.xpath_number("floor(2.9)")? == 2.0
+    assert doc.xpath_number("ceiling(2.1)")? == 3.0
+    assert doc.xpath_number("round(2.5)")? == 3.0
+    assert doc.xpath_number("10 div 4")? == 2.5
+    assert doc.xpath_number("10 mod 3")? == 1.0
+    assert doc.xpath_number("-5 + 2 * 3")? == 1.0
+
+    assert doc.xpath_string("normalize-space(//item[@id='10']/name)")? == "Teclado Mecânico"
+    assert doc.xpath_number("string-length(normalize-space(//item[@id='10']/name))")? == 16.0
+    assert doc.xpath_bool("contains(//item[@id='10']/name, 'Mecânico')")?
+    assert doc.xpath_bool("starts-with(//item[@id='42']/name, 'Mouse')")?
+    assert doc.xpath_bool("not(contains(//item[@id='99']/name, 'Mouse'))")?
+    assert doc.xpath_string("concat('ID:', //item[@id='42']/@id)")? == "ID:42"
+    assert doc.xpath_string("substring('abcdef', 2, 3)")? == "bcd"
+    assert doc.xpath_string("substring-before('a:b:c', ':')")? == "a"
+    assert doc.xpath_string("substring-after('a:b:c', ':')")? == "b:c"
+    assert doc.xpath_string("translate('abc-123', 'abc-', 'XYZ')")? == "XYZ123"
+    assert doc.xpath_string("name(/store/section/item[1])")? == "item"
+    assert doc.xpath_string("local-name(/store/section/item[1])")? == "item"
+}
+
+test "Brazilian NF-e XML in ISO-8859-1 and UTF-8 with XPath queries, predicates, and namespaces" {
+    // 1. Plain NF-e XML encoded as raw ISO-8859-1 bytes
+    let nfe_plain: str = """
+<?xml version="1.0" encoding="ISO-8859-1"?>
+<nfeProc versao="4.00">
+  <NFe>
+    <infNFe Id="NFe35261212345678000199550010000001231000001234" versao="4.00">
+      <ide>
+        <nNF>123</nNF>
+        <natOp>VENDA DE MERCADORIA</natOp>
+      </ide>
+      <emit>
+        <CNPJ>12345678000199</CNPJ>
+        <xNome>Comércio Eletrônico São Paulo Ltda</xNome>
+      </emit>
+      <det nItem="1">
+        <prod>
+          <cProd>SKU-001</cProd>
+          <xProd>Placa de Vídeo RTX 4070 — Edição Especial</xProd>
+          <vProd>3499.90</vProd>
+        </prod>
+      </det>
+      <det nItem="2">
+        <prod>
+          <cProd>SKU-002</cProd>
+          <xProd>Memória DDR5 32GB (Atenção: Kit 2x16GB)</xProd>
+          <vProd>799.10</vProd>
+        </prod>
+      </det>
+      <total>
+        <ICMSTot>
+          <vNF>4299.00</vNF>
+        </ICMSTot>
+      </total>
+    </infNFe>
+  </NFe>
+</nfeProc>
+"""
+    let iso_bytes: Vec<u8> = xml_encoding.encoding.WINDOWS_1252.encode(nfe_plain).bytes
+    let doc_iso: Document = Document.parse_bytes(iso_bytes)?
+    assert doc_iso.encoding() == xml_encoding.encoding.WINDOWS_1252
+
+    assert doc_iso.xpath_string("//NFe/infNFe/@Id")? == "NFe35261212345678000199550010000001231000001234"
+    assert doc_iso.xpath_strings("//det/prod/xProd/text()")? == [
+        "Placa de Vídeo RTX 4070 — Edição Especial",
+        "Memória DDR5 32GB (Atenção: Kit 2x16GB)",
+    ]
+    assert doc_iso.xpath_string("//det[@nItem='2']/prod/cProd/text()")? == "SKU-002"
+    assert doc_iso.xpath_string("//emit/xNome/text()")? == "Comércio Eletrônico São Paulo Ltda"
+    assert doc_iso.xpath_number("sum(//det/prod/vProd)")? == 4299.0
+    assert doc_iso.xpath_bool("sum(//det/prod/vProd) = number(//total/ICMSTot/vNF)")?
+
+    // 2. Official namespaced NF-e (`xmlns="http://www.portalfiscal.inf.br/nfe"`) in UTF-8
+    let nfe_ns: str = """
+<?xml version="1.0" encoding="UTF-8"?>
+<nfeProc xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00">
+  <NFe>
+    <infNFe Id="NFe35261299999999000100550010000009991000009999" versao="4.00">
+      <det nItem="1">
+        <prod>
+          <xProd>Monitor Ultrawide 34"</xProd>
+          <vProd>2100.00</vProd>
+        </prod>
+      </det>
+      <det nItem="2">
+        <prod>
+          <xProd>Suporte Articulado</xProd>
+          <vProd>199.50</vProd>
+        </prod>
+      </det>
+    </infNFe>
+  </NFe>
+</nfeProc>
+"""
+    let doc_ns: Document = Document.parse(nfe_ns)?
+    // Strict prefix-bound XPath 1.0
+    let ctx_pref: XPathContext = XPathContext.new().with_namespace("nfe", "http://www.portalfiscal.inf.br/nfe")
+    assert doc_ns.xpath_string_with("//nfe:NFe/nfe:infNFe/@Id", ctx_pref)? == "NFe35261299999999000100550010000009991000009999"
+    assert doc_ns.xpath_strings_with("//nfe:det/nfe:prod/nfe:xProd/text()", ctx_pref)? == [
+        "Monitor Ultrawide 34\"",
+        "Suporte Articulado",
+    ]
+    assert doc_ns.xpath_string_with("namespace-uri(//nfe:infNFe)", ctx_pref)? == "http://www.portalfiscal.inf.br/nfe"
+
+    // Default-namespace XPath context (ergonomic unprefixed paths on default-NS NF-e)
+    let ctx_def: XPathContext = XPathContext.new().with_default_namespace("http://www.portalfiscal.inf.br/nfe")
+    assert doc_ns.xpath_string_with("//NFe/infNFe/@Id", ctx_def)? == "NFe35261299999999000100550010000009991000009999"
+    assert doc_ns.xpath_strings_with("//det/prod/xProd/text()", ctx_def)? == [
+        "Monitor Ultrawide 34\"",
+        "Suporte Articulado",
+    ]
+
+    // Local-name wildcard (`*:`) works without declaring any namespace bindings
+    assert doc_ns.xpath_strings("//*:det/*:prod/*:xProd/text()")? == [
+        "Monitor Ultrawide 34\"",
+        "Suporte Articulado",
+    ]
+}
+
+test "XPath error handling on malformed syntax, unbound prefix, and bad functions" {
+    let doc: Document = Document.parse("<a/>")?
+    let e1: Option<XPathError> = try { let _ = doc.xpath("//a[")?; .None } catch { e => .Some(e) }
+    assert e1 is .Some(_)
+    let e2: Option<XPathError> = try { let _ = doc.xpath("//ns:a")?; .None } catch { e => .Some(e) }
+    assert e2 is .Some(_)
+    let e3: Option<XPathError> = try { let _ = doc.xpath("unknown_fn()")?; .None } catch { e => .Some(e) }
+    assert e3 is .Some(_)
+    let e4: Option<XPathError> = try { let _ = doc.xpath("count(1, 2)")?; .None } catch { e => .Some(e) }
+    assert e4 is .Some(_)
+}
+
+test "Brazilian NFS-e (ABRASF) in ISO-8859-1 with multi-namespace XPath and keyword-named tags" {
+    let nfse_xml: str = """
+<?xml version="1.0" encoding="ISO-8859-1"?>
+<?xml-stylesheet type="text/xsl" href="nfse.xsl"?>
+<ConsultarNfseResposta xmlns="http://www.abrasf.org.br/nfse.xsd" xmlns:ds="http://www.w3.org/2000/09/xmldsig#">
+  <ListaNfse>
+    <CompNfse>
+      <Nfse versao="2.04">
+        <InfNfse Id="NFSe-2026-0001">
+          <Numero>20260001</Numero>
+          <Servico>
+            <Valores>
+              <ValorServicos>1500.00</ValorServicos>
+              <Aliquota>0.02</Aliquota>
+            </Valores>
+            <Discriminacao>Consultoria em Engenharia de Software — São Paulo/SP</Discriminacao>
+          </Servico>
+          <PrestadorServico>
+            <RazaoSocial>Nerd Ofertas Tecnologia Ltda</RazaoSocial>
+          </PrestadorServico>
+        </InfNfse>
+        <ds:Signature>
+          <ds:SignatureValue>ABC123==</ds:SignatureValue>
+        </ds:Signature>
+      </Nfse>
+    </CompNfse>
+  </ListaNfse>
+</ConsultarNfseResposta>
+"""
+    let bytes: Vec<u8> = xml_encoding.encoding.WINDOWS_1252.encode(nfse_xml).bytes
+    let doc: Document = Document.parse_bytes(bytes)?
+    assert doc.encoding() == xml_encoding.encoding.WINDOWS_1252
+
+    let ctx: XPathContext = XPathContext.new()
+        .with_namespace("nfse", "http://www.abrasf.org.br/nfse.xsd")
+        .with_namespace("ds", "http://www.w3.org/2000/09/xmldsig#")
+    assert doc.xpath_string_with("//nfse:InfNfse/@Id", ctx)? == "NFSe-2026-0001"
+    assert doc.xpath_string_with("//nfse:Servico/nfse:Discriminacao/text()", ctx)? == "Consultoria em Engenharia de Software — São Paulo/SP"
+    assert doc.xpath_string_with("//ds:Signature/ds:SignatureValue/text()", ctx)? == "ABC123=="
+    assert doc.xpath_string_with("//processing-instruction('xml-stylesheet')", ctx)? == "type=\"text/xsl\" href=\"nfse.xsl\""
+
+    // `with_ignore_namespaces(true)` matches unprefixed element names across namespaces
+    let lax: XPathContext = XPathContext.new().with_ignore_namespaces(true)
+    assert doc.xpath_string_with("//PrestadorServico/RazaoSocial/text()", lax)? == "Nerd Ofertas Tecnologia Ltda"
+
+    // XPath §3.7 lexical disambiguation: element names `and`, `or`, `div`, `mod` work alongside operators!
+    let kw_doc: Document = Document.parse("<ops><and>10</and><or>20</or><div>4</div><mod>3</mod></ops>")?
+    assert kw_doc.xpath_number("/ops/and + /ops/or")? == 30.0
+    assert kw_doc.xpath_number("/ops/or div /ops/div")? == 5.0
+    assert kw_doc.xpath_number("/ops/and mod /ops/mod")? == 1.0
+    assert kw_doc.xpath_bool("/ops/and = 10 and /ops/or = 20")?
+    // Empty node-set existential comparisons per XPath 1.0 §3.4
+    assert !kw_doc.xpath_bool("//missing = 'x'")?
+    assert !kw_doc.xpath_bool("//missing != 'x'")?
+    assert kw_doc.xpath_string("string(number('not-a-number'))")? == "NaN"
+    assert !kw_doc.xpath_bool("boolean(number('not-a-number'))")?
+}

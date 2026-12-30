@@ -1,0 +1,280 @@
+// Core data model for `xml_encoding.xml_dom`: compact arena DOM inspired by `RazrFalcon/roxmltree`.
+namespace xml_encoding.xml_dom
+
+/// The XML namespace URI (`http://www.w3.org/XML/1998/namespace`), permanently bound to prefix `xml`.
+pub const NS_XML_URI: str = "http://www.w3.org/XML/1998/namespace"
+
+/// The XMLNS namespace URI (`http://www.w3.org/2000/xmlns/`), which must never be declared.
+pub const NS_XMLNS_URI: str = "http://www.w3.org/2000/xmlns/"
+
+/// Position in the UTF-8 XML source text (1-based line and column, 0-based byte offset).
+@derive(Copy, Eq, Show)
+pub struct TextPos {
+    pub line: u64,
+    pub col: u64,
+    pub byte_offset: u64,
+}
+
+pub fn TextPos.new(line: u64, col: u64, byte_offset: u64) -> TextPos {
+    TextPos { line, col, byte_offset }
+}
+
+/// Half-open byte range `[start, end)` in the decoded UTF-8 XML source text.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub start: u64,
+    pub end: u64,
+}
+
+pub fn Span.new(start: u64, end: u64) -> Span {
+    Span { start, end }
+}
+
+/// Compact arena index of a node inside a `Document` (`0` is always the `Root` node).
+@derive(Copy, Eq, Show)
+pub struct NodeId {
+    pub index: u64,
+}
+
+pub fn NodeId.new(index: u64) -> NodeId {
+    NodeId { index }
+}
+
+pub fn NodeId.root() -> NodeId {
+    NodeId { index: 0u64 }
+}
+
+/// The five node kinds of `roxmltree`'s read-only DOM model.
+@derive(Copy, Eq, Show)
+pub enum NodeType {
+    Root,
+    Element,
+    Text,
+    Comment,
+    PI,
+}
+
+/// Resolved XML namespace + local name pair.
+@derive(Eq, Show)
+pub struct ExpandedName {
+    pub ns: Option<str>,
+    pub local: str,
+}
+
+pub fn ExpandedName.new(ns: Option<str>, local: str) -> ExpandedName {
+    ExpandedName { ns: ns.clone(), local: local.clone() }
+}
+
+pub fn ExpandedName.namespace_uri(e: ExpandedName) -> Option<str> {
+    e.ns.clone()
+}
+
+/// A namespace declaration (`xmlns="..."` has `prefix: .None`; `xmlns:p="..."` has `prefix: .Some("p")`).
+@derive(Eq, Show)
+pub struct Namespace {
+    pub prefix: Option<str>,
+    pub uri: str,
+}
+
+/// A resolved XML attribute belonging to an element node.
+@derive(Eq, Show)
+pub struct Attribute {
+    pub ns: Option<str>,
+    pub prefix: Option<str>,
+    pub local: str,
+    pub value: str,
+    pub span: Span,
+}
+
+/// A Processing Instruction (`<?target value?>`).
+@derive(Eq, Show)
+pub struct ProcessingInstruction {
+    pub target: str,
+    pub value: Option<str>,
+}
+
+/// Configurable parsing options and anti-DoS resource limits.
+@derive(Eq, Show)
+pub struct ParsingOptions {
+    /// Whether `<!DOCTYPE ...>` declarations are permitted (default: `false`, matching `roxmltree`).
+    pub allow_dtd: bool = false,
+    /// Maximum total nodes allowed in the document arena (default: 1,000,000).
+    pub nodes_limit: u64 = 1000000u64,
+    /// Maximum element nesting depth (default: 256).
+    pub max_depth: u64 = 256u64,
+    /// Maximum attributes on a single element (default: 1,024).
+    pub max_attributes_per_element: u64 = 1024u64,
+    /// Maximum total attributes across the document (default: 1,000,000).
+    pub max_total_attributes: u64 = 1000000u64,
+    /// Maximum unique namespace entries in the document (default: 65,535).
+    pub max_namespaces: u64 = 65535u64,
+    /// Maximum nested entity expansion depth (anti-billion-laughs, default: 10).
+    pub max_entity_depth: u64 = 10u64,
+    /// Maximum total entity expansions within a single root reference (anti-billion-laughs, default: 255).
+    pub max_entity_expansions: u64 = 255u64,
+    /// Maximum cumulative output bytes produced by DTD entity expansions across the document (default: 1 MiB).
+    pub max_entity_output_bytes: u64 = 1048576u64,
+}
+
+pub fn ParsingOptions.default() -> ParsingOptions {
+    ParsingOptions {
+        allow_dtd: false,
+        nodes_limit: 1000000u64,
+        max_depth: 256u64,
+        max_attributes_per_element: 1024u64,
+        max_total_attributes: 1000000u64,
+        max_namespaces: 65535u64,
+        max_entity_depth: 10u64,
+        max_entity_expansions: 255u64,
+        max_entity_output_bytes: 1048576u64,
+    }
+}
+
+pub fn ParsingOptions.with_allow_dtd(move opts: ParsingOptions, allow: bool) -> ParsingOptions {
+    ParsingOptions { allow_dtd: allow, ..opts }
+}
+
+pub fn ParsingOptions.with_nodes_limit(move opts: ParsingOptions, limit: u64) -> ParsingOptions {
+    ParsingOptions { nodes_limit: limit, ..opts }
+}
+
+pub fn ParsingOptions.with_max_depth(move opts: ParsingOptions, depth: u64) -> ParsingOptions {
+    ParsingOptions { max_depth: depth, ..opts }
+}
+
+pub fn ParsingOptions.with_max_attributes_per_element(move opts: ParsingOptions, limit: u64) -> ParsingOptions {
+    ParsingOptions { max_attributes_per_element: limit, ..opts }
+}
+
+pub fn ParsingOptions.with_max_entity_expansions(move opts: ParsingOptions, limit: u64) -> ParsingOptions {
+    ParsingOptions { max_entity_expansions: limit, ..opts }
+}
+
+pub fn ParsingOptions.with_max_entity_depth(move opts: ParsingOptions, depth: u64) -> ParsingOptions {
+    ParsingOptions { max_entity_depth: depth, ..opts }
+}
+
+/// Typed XML 1.0 + Namespaces 1.0 parsing errors with source position `(line, col, byte_offset)`.
+@derive(Eq, Show)
+pub enum Error {
+    InvalidXmlPrefixUri { pos: TextPos },
+    UnexpectedXmlUri { pos: TextPos },
+    UnexpectedXmlnsUri { pos: TextPos },
+    InvalidElementNamePrefix { pos: TextPos },
+    DuplicatedNamespace { name: str, pos: TextPos },
+    UnknownNamespace { prefix: str, pos: TextPos },
+    UnexpectedCloseTag { expected: str, actual: str, pos: TextPos },
+    UnexpectedEntityCloseTag { pos: TextPos },
+    UnknownEntityReference { name: str, pos: TextPos },
+    MalformedEntityReference { pos: TextPos },
+    EntityReferenceLoop { pos: TextPos },
+    EntityExpansionLimitReached { pos: TextPos },
+    InvalidAttributeValue { pos: TextPos },
+    DuplicatedAttribute { name: str, pos: TextPos },
+    NoRootNode,
+    MultipleRootNodes { pos: TextPos },
+    UnclosedRootNode { pos: TextPos },
+    UnexpectedDeclaration { pos: TextPos },
+    DtdDetected { pos: TextPos },
+    NodesLimitReached { pos: TextPos },
+    DepthLimitReached { pos: TextPos },
+    AttributesLimitReached { pos: TextPos },
+    NamespacesLimitReached { pos: TextPos },
+    InvalidName { pos: TextPos },
+    NonXmlChar { scalar: u32, pos: TextPos },
+    InvalidComment { pos: TextPos },
+    InvalidPi { pos: TextPos },
+    InvalidCharacterData { pos: TextPos },
+    MalformedSyntax { message: str, pos: TextPos },
+    UnsupportedEncoding { label: str, pos: TextPos },
+    InvalidEncodingData { pos: TextPos },
+    UnexpectedEndOfStream { pos: TextPos },
+}
+
+/// Returns the source position associated with an XML error.
+pub fn Error.pos(e: Error) -> TextPos {
+    match e {
+        .InvalidXmlPrefixUri { pos } => pos,
+        .UnexpectedXmlUri { pos } => pos,
+        .UnexpectedXmlnsUri { pos } => pos,
+        .InvalidElementNamePrefix { pos } => pos,
+        .DuplicatedNamespace { pos, .. } => pos,
+        .UnknownNamespace { pos, .. } => pos,
+        .UnexpectedCloseTag { pos, .. } => pos,
+        .UnexpectedEntityCloseTag { pos } => pos,
+        .UnknownEntityReference { pos, .. } => pos,
+        .MalformedEntityReference { pos } => pos,
+        .EntityReferenceLoop { pos } => pos,
+        .EntityExpansionLimitReached { pos } => pos,
+        .InvalidAttributeValue { pos } => pos,
+        .DuplicatedAttribute { pos, .. } => pos,
+        .NoRootNode => TextPos.new(1u64, 1u64, 0u64),
+        .MultipleRootNodes { pos } => pos,
+        .UnclosedRootNode { pos } => pos,
+        .UnexpectedDeclaration { pos } => pos,
+        .DtdDetected { pos } => pos,
+        .NodesLimitReached { pos } => pos,
+        .DepthLimitReached { pos } => pos,
+        .AttributesLimitReached { pos } => pos,
+        .NamespacesLimitReached { pos } => pos,
+        .InvalidName { pos } => pos,
+        .NonXmlChar { pos, .. } => pos,
+        .InvalidComment { pos } => pos,
+        .InvalidPi { pos } => pos,
+        .InvalidCharacterData { pos } => pos,
+        .MalformedSyntax { pos, .. } => pos,
+        .UnsupportedEncoding { pos, .. } => pos,
+        .InvalidEncodingData { pos } => pos,
+        .UnexpectedEndOfStream { pos } => pos,
+    }
+}
+
+/// Compact internal attribute record stored in `Document.attributes`.
+priv struct AttrRecord {
+    priv namespace_idx: Option<u64>,
+    priv prefix: Option<str>,
+    priv local: str,
+    priv value: str,
+    priv span: Span,
+}
+
+/// Compact internal arena node stored in `Document.nodes`.
+priv struct NodeRecord {
+    priv node_type: NodeType,
+    priv parent: Option<NodeId>,
+    priv first_child: Option<NodeId>,
+    priv last_child: Option<NodeId>,
+    priv prev_sibling: Option<NodeId>,
+    priv next_sibling: Option<NodeId>,
+    priv next_subtree: Option<NodeId>,
+    priv namespace_idx: Option<u64>,
+    priv prefix: Option<str>,
+    priv local: str,
+    priv attr_start: u64,
+    priv attr_end: u64,
+    priv ns_start: u64,
+    priv ns_end: u64,
+    priv text: str,
+    priv pi_value: Option<str>,
+    priv span: Span,
+}
+
+/// Immutable XML 1.0 document backed by compact flat arenas for nodes, attributes, and namespaces.
+pub struct Document {
+    priv source: str,
+    priv encoding_used: xml_encoding.encoding.Encoding,
+    priv xml_version: str,
+    priv declared_encoding: Option<str>,
+    priv standalone: Option<bool>,
+    priv nodes: Vec<NodeRecord>,
+    priv attributes: Vec<AttrRecord>,
+    priv namespaces: Vec<Namespace>,
+    priv ns_bindings: Vec<u64>,
+}
+
+/// Borrowed handle to a node inside a `Document` (zero-copy navigation handle).
+@derive(Copy)
+pub struct Node {
+    priv doc: view Document,
+    pub id: NodeId,
+}

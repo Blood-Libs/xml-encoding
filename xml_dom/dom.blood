@@ -1,0 +1,518 @@
+// Public `Document` and `Node` navigation API (`roxmltree`-style ergonomic tree traversal).
+namespace xml_encoding.xml_dom
+
+// ============================================================================
+// Document constructors & metadata
+// ============================================================================
+
+/// Parses a UTF-8 XML 1.0 string using default `ParsingOptions` (`allow_dtd: false`).
+pub fn Document.parse(text: str) -> Document fails { Error } {
+    Document.parse_with_options(text, ParsingOptions.default())?
+}
+
+/// Parses a UTF-8 XML 1.0 string with custom `ParsingOptions`.
+pub fn Document.parse_with_options(text: str, opts: ParsingOptions) -> Document fails { Error } {
+    parse_utf8_internal(text, xml_encoding.encoding.UTF_8, opts)?
+}
+
+/// Parses raw XML bytes in any WHATWG encoding (auto-detecting BOM, UTF-16, or `<?xml encoding="..."?>`).
+pub fn Document.parse_bytes(bytes: [u8]) -> Document fails { Error } {
+    Document.parse_bytes_with_options(bytes, ParsingOptions.default())?
+}
+
+/// Parses raw XML bytes with encoding detection and custom `ParsingOptions`.
+pub fn Document.parse_bytes_with_options(bytes: [u8], opts: ParsingOptions) -> Document fails { Error } {
+    let dec: DecodedXml = decode_xml_bytes(bytes)?
+    parse_utf8_internal(dec.text, dec.encoding, opts)?
+}
+
+/// Returns the document root node (`NodeId.root()`, `NodeType.Root`).
+pub fn Document.root(doc: view Document) -> Node {
+    Node { doc, id: NodeId.root() }
+}
+
+/// Returns the unique root element node of the document.
+pub fn Document.root_element(doc: view Document) -> Node {
+    match doc.root().first_element_child() {
+        .Some(n) => n,
+        .None => doc.root(),
+    }
+}
+
+/// Looks up a node by its `NodeId`, or `.None` if out of bounds.
+pub fn Document.get_node(doc: view Document, id: NodeId) -> Option<Node> {
+    if id.index < doc.nodes.len() {
+        .Some(Node { doc, id })
+    } else {
+        .None
+    }
+}
+
+/// Total number of nodes in the document arena (including the `Root` node).
+pub fn Document.node_count(doc: Document) -> u64 {
+    doc.nodes.len()
+}
+
+/// Returns the decoded UTF-8 XML source string.
+pub fn Document.input_text(doc: view Document) -> view str {
+    doc.source
+}
+
+/// Returns the WHATWG encoding that was used to decode this document.
+pub fn Document.encoding(doc: Document) -> xml_encoding.encoding.Encoding {
+    doc.encoding_used
+}
+
+/// Returns the XML version declared in `<?xml version="..."?>` (default `"1.0"`).
+pub fn Document.xml_version(doc: view Document) -> view str {
+    doc.xml_version
+}
+
+/// Returns the `encoding="..."` attribute declared in the XML declaration, if any.
+pub fn Document.declared_encoding(doc: Document) -> Option<str> {
+    doc.declared_encoding.clone()
+}
+
+/// Returns the `standalone` declaration value, if any.
+pub fn Document.standalone(doc: Document) -> Option<bool> {
+    doc.standalone
+}
+
+/// Computes `(line, col, byte_offset)` for any byte offset in `doc.input_text()`.
+pub fn Document.text_pos_at(doc: Document, byte_offset: u64) -> TextPos {
+    compute_text_pos(doc.source, byte_offset)
+}
+
+/// Returns all nodes in the document in pre-order (root first).
+pub fn Document.descendants(doc: view Document) -> Vec<Node> {
+    doc.root().descendants()
+}
+
+// ============================================================================
+// Direct NodeId helpers on Document (zero-view, used by XPath and callers holding NodeId)
+// ============================================================================
+
+pub fn Document.node_type_of(doc: Document, id: NodeId) -> NodeType {
+    doc.nodes[id.index].node_type
+}
+
+pub fn Document.parent_id(doc: Document, id: NodeId) -> Option<NodeId> {
+    doc.nodes[id.index].parent
+}
+
+pub fn Document.first_child_id(doc: Document, id: NodeId) -> Option<NodeId> {
+    doc.nodes[id.index].first_child
+}
+
+pub fn Document.last_child_id(doc: Document, id: NodeId) -> Option<NodeId> {
+    doc.nodes[id.index].last_child
+}
+
+pub fn Document.prev_sibling_id(doc: Document, id: NodeId) -> Option<NodeId> {
+    doc.nodes[id.index].prev_sibling
+}
+
+pub fn Document.next_sibling_id(doc: Document, id: NodeId) -> Option<NodeId> {
+    doc.nodes[id.index].next_sibling
+}
+
+pub fn Document.tag_name_of(doc: Document, id: NodeId) -> ExpandedName {
+    let ns: Option<str> = match doc.nodes[id.index].namespace_idx {
+        .Some(idx) => .Some(doc.namespaces[idx].uri.clone()),
+        .None => .None,
+    }
+    ExpandedName {
+        ns,
+        local: doc.nodes[id.index].local.clone(),
+    }
+}
+
+pub fn Document.qname_of(doc: Document, id: NodeId) -> str {
+    let local: str = doc.nodes[id.index].local.clone()
+    match doc.nodes[id.index].prefix {
+        .Some(p) => "$p:$local",
+        .None => local,
+    }
+}
+
+pub fn Document.attribute_of(doc: Document, id: NodeId, name: str) -> Option<str> {
+    let a0: u64 = doc.nodes[id.index].attr_start
+    let a1: u64 = doc.nodes[id.index].attr_end
+    for k in a0..a1 {
+        if doc.attributes[k].namespace_idx is .None && doc.attributes[k].local == name {
+            return .Some(doc.attributes[k].value.clone())
+        }
+    }
+    .None
+}
+
+pub fn Document.attribute_ns_of(doc: Document, id: NodeId, ns: str, local: str) -> Option<str> {
+    let a0: u64 = doc.nodes[id.index].attr_start
+    let a1: u64 = doc.nodes[id.index].attr_end
+    for k in a0..a1 {
+        if doc.attributes[k].local == local {
+            match doc.attributes[k].namespace_idx {
+                .Some(idx) => {
+                    if doc.namespaces[idx].uri == ns {
+                        return .Some(doc.attributes[k].value.clone())
+                    }
+                },
+                .None => {
+                    if ns.is_empty() {
+                        return .Some(doc.attributes[k].value.clone())
+                    }
+                },
+            }
+        }
+    }
+    .None
+}
+
+pub fn Document.children_ids(doc: Document, id: NodeId) -> Vec<NodeId> {
+    let res: Vec<NodeId> = []
+    let cur: Option<NodeId> = doc.nodes[id.index].first_child
+    while cur is .Some(cid) {
+        res.push(cid)
+        cur = doc.nodes[cid.index].next_sibling
+    }
+    res
+}
+
+pub fn Document.descendant_ids(doc: Document, id: NodeId) -> Vec<NodeId> {
+    // Nodes are stored in strict document pre-order; subtree ends at `next_subtree` (or end of parent subtree).
+    let res: Vec<NodeId> = []
+    let stop: u64 = subtree_end_index(doc, id)
+    for idx in id.index..stop {
+        res.push(NodeId.new(idx))
+    }
+    res
+}
+
+priv fn subtree_end_index(doc: Document, id: NodeId) -> u64 {
+    let cur: Option<NodeId> = .Some(id)
+    while cur is .Some(cid) {
+        if doc.nodes[cid.index].next_subtree is .Some(ns) {
+            return ns.index
+        }
+        cur = doc.nodes[cid.index].parent
+    }
+    doc.nodes.len()
+}
+
+pub fn Document.ancestor_ids(doc: Document, id: NodeId) -> Vec<NodeId> {
+    let res: Vec<NodeId> = []
+    let cur: Option<NodeId> = .Some(id)
+    while cur is .Some(cid) {
+        res.push(cid)
+        cur = doc.nodes[cid.index].parent
+    }
+    res
+}
+
+pub fn Document.text_of(doc: Document, id: NodeId) -> Option<str> {
+    match doc.nodes[id.index].node_type {
+        .Text | .Comment => .Some(doc.nodes[id.index].text.clone()),
+        .Element => {
+            if doc.nodes[id.index].first_child is .Some(fc) {
+                if doc.nodes[fc.index].node_type is .Text {
+                    return .Some(doc.nodes[fc.index].text.clone())
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+pub fn Document.descendant_text_of(doc: Document, id: NodeId) -> str {
+    if doc.nodes[id.index].node_type is .Text {
+        return doc.nodes[id.index].text.clone()
+    }
+    if doc.nodes[id.index].node_type is .Comment {
+        return doc.nodes[id.index].text.clone()
+    }
+    if doc.nodes[id.index].node_type is .PI {
+        return match doc.nodes[id.index].pi_value {
+            .Some(v) => v.clone(),
+            .None => "",
+        }
+    }
+    let out: str = ""
+    let stop: u64 = subtree_end_index(doc, id)
+    for idx in id.index..stop {
+        if doc.nodes[idx].node_type is .Text {
+            out.push(doc.nodes[idx].text)
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Ergonomic `Node` methods
+// ============================================================================
+
+pub fn Node.node_type(n: Node) -> NodeType {
+    n.doc.nodes[n.id.index].node_type
+}
+
+pub fn Node.is_root(n: Node) -> bool {
+    n.node_type() is .Root
+}
+
+pub fn Node.is_element(n: Node) -> bool {
+    n.node_type() is .Element
+}
+
+pub fn Node.is_text(n: Node) -> bool {
+    n.node_type() is .Text
+}
+
+pub fn Node.is_comment(n: Node) -> bool {
+    n.node_type() is .Comment
+}
+
+pub fn Node.is_pi(n: Node) -> bool {
+    n.node_type() is .PI
+}
+
+pub fn Node.parent(n: Node) -> Option<Node> {
+    match n.doc.nodes[n.id.index].parent {
+        .Some(pid) => .Some(Node { doc: n.doc, id: pid }),
+        .None => .None,
+    }
+}
+
+pub fn Node.first_child(n: Node) -> Option<Node> {
+    match n.doc.nodes[n.id.index].first_child {
+        .Some(cid) => .Some(Node { doc: n.doc, id: cid }),
+        .None => .None,
+    }
+}
+
+pub fn Node.last_child(n: Node) -> Option<Node> {
+    match n.doc.nodes[n.id.index].last_child {
+        .Some(cid) => .Some(Node { doc: n.doc, id: cid }),
+        .None => .None,
+    }
+}
+
+pub fn Node.prev_sibling(n: Node) -> Option<Node> {
+    match n.doc.nodes[n.id.index].prev_sibling {
+        .Some(sid) => .Some(Node { doc: n.doc, id: sid }),
+        .None => .None,
+    }
+}
+
+pub fn Node.next_sibling(n: Node) -> Option<Node> {
+    match n.doc.nodes[n.id.index].next_sibling {
+        .Some(sid) => .Some(Node { doc: n.doc, id: sid }),
+        .None => .None,
+    }
+}
+
+pub fn Node.first_element_child(n: Node) -> Option<Node> {
+    let cur: Option<Node> = n.first_child()
+    while cur is .Some(c) {
+        if c.is_element() {
+            return .Some(c)
+        }
+        cur = c.next_sibling()
+    }
+    .None
+}
+
+pub fn Node.last_element_child(n: Node) -> Option<Node> {
+    let cur: Option<Node> = n.last_child()
+    while cur is .Some(c) {
+        if c.is_element() {
+            return .Some(c)
+        }
+        cur = c.prev_sibling()
+    }
+    .None
+}
+
+pub fn Node.next_sibling_element(n: Node) -> Option<Node> {
+    let cur: Option<Node> = n.next_sibling()
+    while cur is .Some(c) {
+        if c.is_element() {
+            return .Some(c)
+        }
+        cur = c.next_sibling()
+    }
+    .None
+}
+
+pub fn Node.prev_sibling_element(n: Node) -> Option<Node> {
+    let cur: Option<Node> = n.prev_sibling()
+    while cur is .Some(c) {
+        if c.is_element() {
+            return .Some(c)
+        }
+        cur = c.prev_sibling()
+    }
+    .None
+}
+
+pub fn Node.has_children(n: Node) -> bool {
+    n.doc.nodes[n.id.index].first_child is .Some(_)
+}
+
+pub fn Node.children(n: Node) -> Vec<Node> {
+    let res: Vec<Node> = []
+    let cur: Option<NodeId> = n.doc.nodes[n.id.index].first_child
+    while cur is .Some(cid) {
+        res.push(Node { doc: n.doc, id: cid })
+        cur = n.doc.nodes[cid.index].next_sibling
+    }
+    res
+}
+
+pub fn Node.descendants(n: Node) -> Vec<Node> {
+    let res: Vec<Node> = []
+    let stop: u64 = subtree_end_index(n.doc, n.id)
+    for idx in n.id.index..stop {
+        res.push(Node { doc: n.doc, id: NodeId.new(idx) })
+    }
+    res
+}
+
+pub fn Node.ancestors(n: Node) -> Vec<Node> {
+    let res: Vec<Node> = []
+    let cur: Option<NodeId> = .Some(n.id)
+    while cur is .Some(cid) {
+        res.push(Node { doc: n.doc, id: cid })
+        cur = n.doc.nodes[cid.index].parent
+    }
+    res
+}
+
+pub fn Node.tag_name(n: Node) -> ExpandedName {
+    n.doc.tag_name_of(n.id)
+}
+
+pub fn Node.has_tag_name(n: Node, local: str) -> bool {
+    n.is_element() && n.doc.nodes[n.id.index].local == local
+}
+
+pub fn Node.has_tag_name_ns(n: Node, ns: str, local: str) -> bool {
+    if !n.is_element() || n.doc.nodes[n.id.index].local != local {
+        return false
+    }
+    match n.doc.nodes[n.id.index].namespace_idx {
+        .Some(idx) => n.doc.namespaces[idx].uri == ns,
+        .None => ns.is_empty(),
+    }
+}
+
+pub fn Node.attribute(n: Node, name: str) -> Option<str> {
+    n.doc.attribute_of(n.id, name)
+}
+
+pub fn Node.attribute_ns(n: Node, ns: str, local: str) -> Option<str> {
+    n.doc.attribute_ns_of(n.id, ns, local)
+}
+
+pub fn Node.has_attribute(n: Node, name: str) -> bool {
+    n.attribute(name) is .Some(_)
+}
+
+pub fn Node.attributes(n: Node) -> Vec<Attribute> {
+    let res: Vec<Attribute> = []
+    let a0: u64 = n.doc.nodes[n.id.index].attr_start
+    let a1: u64 = n.doc.nodes[n.id.index].attr_end
+    for k in a0..a1 {
+        let ns: Option<str> = match n.doc.attributes[k].namespace_idx {
+            .Some(idx) => .Some(n.doc.namespaces[idx].uri.clone()),
+            .None => .None,
+        }
+        res.push(Attribute {
+            ns,
+            prefix: n.doc.attributes[k].prefix.clone(),
+            local: n.doc.attributes[k].local.clone(),
+            value: n.doc.attributes[k].value.clone(),
+            span: n.doc.attributes[k].span,
+        })
+    }
+    res
+}
+
+pub fn Node.namespaces(n: Node) -> Vec<Namespace> {
+    let res: Vec<Namespace> = []
+    let n0: u64 = n.doc.nodes[n.id.index].ns_start
+    let n1: u64 = n.doc.nodes[n.id.index].ns_end
+    for k in n0..n1 {
+        let idx: u64 = n.doc.ns_bindings[k]
+        res.push(Namespace {
+            prefix: n.doc.namespaces[idx].prefix.clone(),
+            uri: n.doc.namespaces[idx].uri.clone(),
+        })
+    }
+    res
+}
+
+pub fn Node.lookup_namespace_uri(n: Node, prefix: Option<str>) -> Option<str> {
+    if prefix == .Some("xml") {
+        return .Some(NS_XML_URI)
+    }
+    let n0: u64 = n.doc.nodes[n.id.index].ns_start
+    let n1: u64 = n.doc.nodes[n.id.index].ns_end
+    for k in n0..n1 {
+        let idx: u64 = n.doc.ns_bindings[k]
+        if n.doc.namespaces[idx].prefix == prefix {
+            let uri: str = n.doc.namespaces[idx].uri.clone()
+            return if uri.is_empty() { .None } else { .Some(uri) }
+        }
+    }
+    .None
+}
+
+pub fn Node.lookup_prefix(n: Node, uri: str) -> Option<str> {
+    if uri == NS_XML_URI {
+        return .Some("xml")
+    }
+    let n0: u64 = n.doc.nodes[n.id.index].ns_start
+    let n1: u64 = n.doc.nodes[n.id.index].ns_end
+    for k in n0..n1 {
+        let idx: u64 = n.doc.ns_bindings[k]
+        if n.doc.namespaces[idx].uri == uri {
+            return n.doc.namespaces[idx].prefix.clone()
+        }
+    }
+    .None
+}
+
+pub fn Node.text(n: Node) -> Option<str> {
+    n.doc.text_of(n.id)
+}
+
+pub fn Node.tail(n: Node) -> Option<str> {
+    if n.next_sibling() is .Some(sib) {
+        if sib.is_text() {
+            return sib.text()
+        }
+    }
+    .None
+}
+
+pub fn Node.descendant_text(n: Node) -> str {
+    n.doc.descendant_text_of(n.id)
+}
+
+pub fn Node.pi(n: Node) -> Option<ProcessingInstruction> {
+    if !(n.node_type() is .PI) {
+        return .None
+    }
+    .Some(ProcessingInstruction {
+        target: n.doc.nodes[n.id.index].text.clone(),
+        value: n.doc.nodes[n.id.index].pi_value.clone(),
+    })
+}
+
+pub fn Node.span(n: Node) -> Span {
+    n.doc.nodes[n.id.index].span
+}
+
+pub fn Node.text_pos(n: Node) -> TextPos {
+    n.doc.text_pos_at(n.span().start)
+}
