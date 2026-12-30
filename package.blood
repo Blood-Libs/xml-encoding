@@ -3,7 +3,7 @@
 /// - `xml_encoding.xml_dom`: Immutable XML 1.0 + Namespaces 1.0 arena DOM (`roxmltree`-inspired) + XPath 1.0 engine
 Package {
     name: "xml_encoding"
-    version: "0.1.0"
+    version: "0.2.0"
     src: "."
     caps: []
 }

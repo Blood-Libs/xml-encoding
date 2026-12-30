@@ -7,14 +7,16 @@ namespace xml_encoding.encoding
 // ============================================================================
 
 priv fn jis0208_symbol_decode(pointer: u64) -> Option<u16> {
-    let n: u64 = tbl_len(JIS0208_SYMBOL_TRIPLES)
+    let tbs: [u8] = JIS0208_SYMBOL_TRIPLES
+    let sbs: [u8] = JIS0208_SYMBOLS
+    let n: u64 = tbs.len / 3u64
     let i: u64 = 0u64
     while i < n {
-        let start: u64 = tbl_u16(JIS0208_SYMBOL_TRIPLES, i).to_u64()
-        let length: u64 = tbl_u16(JIS0208_SYMBOL_TRIPLES, i + 1u64).to_u64()
+        let start: u64 = tbl_u16_slice(tbs, i).to_u64()
+        let length: u64 = tbl_u16_slice(tbs, i + 1u64).to_u64()
         if pointer >= start && (pointer - start) < length {
-            let offset: u64 = tbl_u16(JIS0208_SYMBOL_TRIPLES, i + 2u64).to_u64()
-            return .Some(tbl_u16(JIS0208_SYMBOLS, (pointer - start) + offset))
+            let offset: u64 = tbl_u16_slice(tbs, i + 2u64).to_u64()
+            return .Some(tbl_u16_slice(sbs, (pointer - start) + offset))
         }
         i += 3u64
     }
@@ -46,13 +48,14 @@ priv fn ibm_symbol_encode(bmp: u16) -> Option<u64> {
 }
 
 priv fn jis0208_range_decode(pointer: u64) -> Option<u16> {
-    let n: u64 = tbl_len(JIS0208_RANGE_TRIPLES)
+    let rbs: [u8] = JIS0208_RANGE_TRIPLES
+    let n: u64 = rbs.len / 3u64
     let i: u64 = 0u64
     while i < n {
-        let start: u64 = tbl_u16(JIS0208_RANGE_TRIPLES, i).to_u64()
-        let length: u64 = tbl_u16(JIS0208_RANGE_TRIPLES, i + 1u64).to_u64()
+        let start: u64 = tbl_u16_slice(rbs, i).to_u64()
+        let length: u64 = tbl_u16_slice(rbs, i + 1u64).to_u64()
         if pointer >= start && (pointer - start) < length {
-            let offset: u64 = tbl_u16(JIS0208_RANGE_TRIPLES, i + 2u64).to_u64()
+            let offset: u64 = tbl_u16_slice(rbs, i + 2u64).to_u64()
             return .Some(((pointer - start) + offset).to_u16())
         }
         i += 3u64
@@ -131,6 +134,22 @@ priv fn new_lead_state() -> LeadState {
     LeadState { has_lead: false, lead_minus_offset: 0u8 }
 }
 
+priv fn jis0208_decode_pointer_slow(pointer: u64, allow_upper_ibm: bool, allow_pua: bool) -> Option<u16> {
+    if allow_upper_ibm && pointer >= 10744u64 && (pointer - 10744u64) < tbl_len(IBM_KANJI) {
+        return .Some(tbl_u16(IBM_KANJI, pointer - 10744u64))
+    }
+    if pointer >= 8272u64 && (pointer - 8272u64) < tbl_len(IBM_KANJI) {
+        return .Some(tbl_u16(IBM_KANJI, pointer - 8272u64))
+    }
+    if allow_pua && pointer >= 8836u64 && pointer <= 10715u64 {
+        return .Some((0xE000u64 - 8836u64 + pointer).to_u16())
+    }
+    if jis0208_symbol_decode(pointer) is .Some(bmp) {
+        return .Some(bmp)
+    }
+    jis0208_range_decode(pointer)
+}
+
 priv fn shift_jis_decode_chunk(mut st: LeadState, src: [u8], is_last: bool, mut out: str) -> bool {
     let had_errors: bool = false
     let i: u64 = 0u64
@@ -139,8 +158,9 @@ priv fn shift_jis_decode_chunk(mut st: LeadState, src: [u8], is_last: bool, mut 
         let b: u8 = src[i]
         if !st.has_lead {
             if b < 0x80u8 {
-                out.push_byte(b)
-                i += 1u64
+                let na: u64 = std.bytes.find_non_ascii(src, i, n)
+                str_push_ascii_run(mut out, src, i, na)
+                i = na
             } else if b == 0x80u8 {
                 std.text.push_scalar(mut out, 0x80u32)
                 i += 1u64
@@ -215,6 +235,102 @@ priv fn shift_jis_decode_chunk(mut st: LeadState, src: [u8], is_last: bool, mut 
         had_errors = true
     }
     had_errors
+}
+
+/// Fast one-shot Shift_JIS decoder: SIMD ASCII chunk copy, 2-byte inline decode, hoisted Kanji slices, SpareWriter UTF-8.
+priv fn shift_jis_decode_oneshot(src: [u8]) -> (str, bool) {
+    let n: u64 = src.len
+    if n == 0u64 {
+        return ("", false)
+    }
+    let first_na: u64 = std.bytes.find_non_ascii(src, 0u64, n)
+    if first_na == n {
+        return (std.text.from_utf8_slice(src) ?? "", false)
+    }
+    let l1: [u8] = JIS0208_LEVEL1_KANJI
+    let l1_len: u64 = l1.len / 3u64
+    let l2: [u8] = JIS0208_LEVEL2_AND_ADDITIONAL_KANJI
+    let l2_len: u64 = l2.len / 3u64
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + (n >> 1u64) + 16u64)
+    if first_na > 0u64 {
+        out.push_bytes(src[0u64..first_na])
+    }
+    let had_errors: bool = false
+    let i: u64 = first_na
+    while i < n {
+        let lim: u64 = if n - i > 4096u64 { i + 4096u64 } else { n }
+        let max_add: u64 = (lim - i) * 3u64 + 6u64
+        let _ = out.write_spare(max_add) { w =>
+            while i < lim {
+                let b: u8 = src[i]
+                if b < 0x80u8 {
+                    if i + 1u64 < lim && src[i + 1u64] < 0x80u8 {
+                        let na: u64 = std.bytes.find_non_ascii(src, i, lim)
+                        w.push_bytes(src[i..na])
+                        i = na
+                    } else {
+                        w.push(b)
+                        i += 1u64
+                    }
+                } else if (b >= 0x81u8 && b <= 0x9Fu8) || (b >= 0xE0u8 && b <= 0xFCu8) {
+                    if i + 1u64 >= n {
+                        sw_push_fffd(mut w)
+                        had_errors = true
+                        i = n
+                    } else {
+                        let lead_off: u8 = if b <= 0x9Fu8 { b - 0x81u8 } else { b - 0xC1u8 }
+                        let b2: u8 = src[i + 1u64]
+                        if lead_off == 0x01u8 && b2 >= 0x9Fu8 && (b2 - 0x9Fu8) < 0x53u8 {
+                            sw_push_utf8_3(mut w, 0x3041u32 + (b2 - 0x9Fu8).to_u32())
+                            i += 2u64
+                        } else if b2 >= 0x40u8 && b2 <= 0xFCu8 && b2 != 0x7Fu8 {
+                            let trail_off: u8 = if b2 < 0x7Fu8 { b2 - 0x40u8 } else { b2 - 0x41u8 }
+                            if lead_off == 0x02u8 && trail_off < 0x56u8 {
+                                sw_push_utf8_3(mut w, 0x30A1u32 + trail_off.to_u32())
+                                i += 2u64
+                            } else {
+                                let pointer: u64 = lead_off.to_u64() * 188u64 + trail_off.to_u64()
+                                if pointer >= 1410u64 && (pointer - 1410u64) < l1_len {
+                                    sw_push_utf8_bmp(mut w, tbl_u16_slice(l1, pointer - 1410u64).to_u32())
+                                    i += 2u64
+                                } else if pointer >= 4418u64 && (pointer - 4418u64) < l2_len {
+                                    sw_push_utf8_bmp(mut w, tbl_u16_slice(l2, pointer - 4418u64).to_u32())
+                                    i += 2u64
+                                } else {
+                                    match jis0208_decode_pointer_slow(pointer, true, true) {
+                                        .Some(bmp) => {
+                                            sw_push_utf8_bmp(mut w, bmp.to_u32())
+                                            i += 2u64
+                                        },
+                                        .None => {
+                                            sw_push_fffd(mut w)
+                                            had_errors = true
+                                            i += if b2 >= 0x80u8 { 2u64 } else { 1u64 }
+                                        },
+                                    }
+                                }
+                            }
+                        } else {
+                            sw_push_fffd(mut w)
+                            had_errors = true
+                            i += if b2 >= 0x80u8 { 2u64 } else { 1u64 }
+                        }
+                    }
+                } else if b >= 0xA1u8 && b <= 0xDFu8 {
+                    sw_push_utf8_3(mut w, 0xFF61u32 + (b - 0xA1u8).to_u32())
+                    i += 1u64
+                } else if b == 0x80u8 {
+                    sw_push_utf8_2(mut w, 0x80u32)
+                    i += 1u64
+                } else {
+                    sw_push_fffd(mut w)
+                    had_errors = true
+                    i += 1u64
+                }
+            }
+        }
+    }
+    (std.bytes.Bytes.into_str(move out) ?? "", had_errors)
 }
 
 priv fn shift_jis_ptr_to_bytes(pointer: u64) -> (u8, u8) {
@@ -348,8 +464,9 @@ priv fn euc_jp_decode_chunk(mut st: EucJpState, src: [u8], is_last: bool, mut ou
         match st.pending {
             .None => {
                 if b < 0x80u8 {
-                    out.push_byte(b)
-                    i += 1u64
+                    let na: u64 = std.bytes.find_non_ascii(src, i, n)
+                    str_push_ascii_run(mut out, src, i, na)
+                    i = na
                 } else if b >= 0xA1u8 && b <= 0xFEu8 {
                     st.pending = .Jis0208Lead { lead_minus_offset: b - 0xA1u8 }
                     i += 1u64
@@ -1020,11 +1137,205 @@ priv fn gb18030_step_byte(mut st: Gb18030State, b: u8, mut out: str, mut replay:
     true
 }
 
+priv fn gb18030_decode_two_sw(
+    first_off: u8,
+    second: u8,
+    gb_hanzi: [u8],
+    gb_sym: [u8],
+    top_ptrs: [u8],
+    top_offs: [u8],
+    left_ptrs: [u8],
+    left_offs: [u8],
+    mut w: std.bytes.SpareWriter,
+) -> bool {
+    if first_off >= 0x20u8 {
+        if second >= 0xA1u8 && second <= 0xFEu8 {
+            let trail_off: u64 = (second - 0xA1u8).to_u64()
+            if first_off >= 0x2Fu8 && first_off < 0x77u8 {
+                let hp: u64 = (first_off - 0x2Fu8).to_u64() * 94u64 + trail_off
+                sw_push_utf8_bmp(mut w, tbl_u16_slice(gb_hanzi, hp).to_u32())
+                return true
+            } else if first_off == 0x20u8 {
+                sw_push_utf8_bmp(mut w, tbl_u16_slice(gb_sym, trail_off).to_u32())
+                return true
+            } else if first_off == 0x25u8 && trail_off >= 63u64 && (trail_off - 63u64) < tbl_len(GB2312_SYMBOLS_AFTER_GREEK) {
+                sw_push_utf8_bmp(mut w, tbl_u16(GB2312_SYMBOLS_AFTER_GREEK, trail_off - 63u64).to_u32())
+                return true
+            } else if first_off == 0x27u8 && trail_off < tbl_len(GB2312_PINYIN) {
+                sw_push_utf8_bmp(mut w, tbl_u16(GB2312_PINYIN, trail_off).to_u32())
+                return true
+            } else if first_off > 0x76u8 {
+                let pua: u32 = 0xE234u32 + ((first_off - 0x77u8).to_u32() * 94u32) + trail_off.to_u32()
+                sw_push_utf8_3(mut w, pua)
+                return true
+            } else {
+                let ptr: u16 = ((first_off - 0x21u8).to_u64() * 94u64 + trail_off).to_u16()
+                let bmp: u16 = tbl_map_ranges_n(GB2312_OTHER_POINTERS, tbl_len(GB2312_OTHER_POINTERS) - 1u64, GB2312_OTHER_UNSORTED_OFFSETS, ptr)
+                sw_push_utf8_bmp(mut w, bmp.to_u32())
+                return true
+            }
+        }
+        if second < 0x40u8 || second > 0xA0u8 || second == 0x7Fu8 {
+            return false
+        }
+        let trail_off: u64 = if second < 0x7Fu8 { (second - 0x40u8).to_u64() } else { (second - 0x41u8).to_u64() }
+        let left_lead: u64 = (first_off - 0x20u8).to_u64()
+        let left_ptr: u64 = left_lead * 96u64 + trail_off
+        let ideo_start: u64 = (0x29u64 - 0x20u64) * 96u64
+        let ideo_len: u64 = ((0x7Du64 - 0x29u64) * 96u64) - 5u64
+        if left_ptr >= ideo_start && (left_ptr - ideo_start) < ideo_len {
+            let bmp: u16 = tbl_map_ranges_slices(left_ptrs, left_offs, (left_ptr - ideo_start).to_u16())
+            sw_push_utf8_bmp(mut w, bmp.to_u32())
+            return true
+        } else if left_ptr < ideo_start {
+            let bmp: u16 = tbl_map_ranges_n(GBK_OTHER_POINTERS, tbl_len(GBK_OTHER_POINTERS) - 1u64, GBK_OTHER_UNSORTED_OFFSETS, left_ptr.to_u16())
+            sw_push_utf8_bmp(mut w, bmp.to_u32())
+            return true
+        } else {
+            let bot_ptr: u64 = left_ptr - (((0x7Du64 - 0x20u64) * 96u64) - 5u64)
+            sw_push_utf8_bmp(mut w, tbl_u16(GBK_BOTTOM, bot_ptr).to_u32())
+            return true
+        }
+    }
+    if second < 0x40u8 || second > 0xFEu8 || second == 0x7Fu8 {
+        return false
+    }
+    let trail_off: u64 = if second < 0x7Fu8 { (second - 0x40u8).to_u64() } else { (second - 0x41u8).to_u64() }
+    let ptr: u64 = first_off.to_u64() * 190u64 + trail_off
+    let bmp: u16 = tbl_map_ranges_slices(top_ptrs, top_offs, ptr.to_u16())
+    sw_push_utf8_bmp(mut w, bmp.to_u32())
+    true
+}
+
+/// Fast one-shot GBK / GB18030 decoder: SIMD ASCII chunk copy, direct 2-byte/4-byte decode, zero replay Vec.
+priv fn gb18030_decode_oneshot(src: [u8]) -> (str, bool) {
+    let n: u64 = src.len
+    if n == 0u64 {
+        return ("", false)
+    }
+    let first_na: u64 = std.bytes.find_non_ascii(src, 0u64, n)
+    if first_na == n {
+        return (std.text.from_utf8_slice(src) ?? "", false)
+    }
+    let gb_hanzi: [u8] = GB2312_HANZI
+    let gb_sym: [u8] = GB2312_SYMBOLS
+    let top_ptrs: [u8] = GBK_TOP_IDEOGRAPH_POINTERS
+    let top_offs: [u8] = GBK_TOP_IDEOGRAPH_OFFSETS
+    let left_ptrs: [u8] = GBK_LEFT_IDEOGRAPH_POINTERS
+    let left_offs: [u8] = GBK_LEFT_IDEOGRAPH_OFFSETS
+    let range_ptrs: [u8] = GB18030_RANGE_POINTERS
+    let range_offs: [u8] = GB18030_RANGE_OFFSETS
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + (n >> 1u64) + 16u64)
+    if first_na > 0u64 {
+        out.push_bytes(src[0u64..first_na])
+    }
+    let had_errors: bool = false
+    let i: u64 = first_na
+    while i < n {
+        let lim: u64 = if n - i > 4096u64 { i + 4096u64 } else { n }
+        let max_add: u64 = (lim - i) * 3u64 + 12u64
+        let _ = out.write_spare(max_add) { w =>
+            while i < lim {
+                let b: u8 = src[i]
+                if b < 0x80u8 {
+                    if i + 1u64 < lim && src[i + 1u64] < 0x80u8 {
+                        let na: u64 = std.bytes.find_non_ascii(src, i, lim)
+                        w.push_bytes(src[i..na])
+                        i = na
+                    } else {
+                        w.push(b)
+                        i += 1u64
+                    }
+                } else if b >= 0x81u8 && b <= 0xFEu8 {
+                    if i + 1u64 >= n {
+                        sw_push_fffd(mut w)
+                        had_errors = true
+                        i = n
+                    } else {
+                        let b2: u8 = src[i + 1u64]
+                        if b >= 0xB0u8 && b <= 0xF7u8 && b2 >= 0xA1u8 && b2 <= 0xFEu8 {
+                            let hp: u64 = (b - 0xB0u8).to_u64() * 94u64 + (b2 - 0xA1u8).to_u64()
+                            sw_push_utf8_bmp(mut w, tbl_u16_slice(gb_hanzi, hp).to_u32())
+                            i += 2u64
+                        } else if b2 >= 0x30u8 && b2 <= 0x39u8 {
+                            if i + 2u64 >= n {
+                                sw_push_fffd(mut w)
+                                had_errors = true
+                                i = n
+                            } else {
+                                let b3: u8 = src[i + 2u64]
+                                if b3 < 0x81u8 || b3 > 0xFEu8 {
+                                    sw_push_fffd(mut w)
+                                    had_errors = true
+                                    i += 1u64
+                                } else if i + 3u64 >= n {
+                                    sw_push_fffd(mut w)
+                                    had_errors = true
+                                    i = n
+                                } else {
+                                    let b4: u8 = src[i + 3u64]
+                                    if b4 < 0x30u8 || b4 > 0x39u8 {
+                                        sw_push_fffd(mut w)
+                                        had_errors = true
+                                        i += 1u64
+                                    } else {
+                                        let pointer: u64 = (b - 0x81u8).to_u64() * 12600u64
+                                            + (b2 - 0x30u8).to_u64() * 1260u64
+                                            + (b3 - 0x81u8).to_u64() * 10u64
+                                            + (b4 - 0x30u8).to_u64()
+                                        if pointer >= 189000u64 && pointer <= 1237575u64 {
+                                            sw_push_utf8_4(mut w, (pointer - 123464u64).to_u32())
+                                        } else if pointer <= 39419u64 {
+                                            let bmp: u16 = if pointer == 7457u64 {
+                                                0xE7C7u16
+                                            } else {
+                                                tbl_map_ranges_slices(range_ptrs, range_offs, pointer.to_u16())
+                                            }
+                                            sw_push_utf8_bmp(mut w, bmp.to_u32())
+                                        } else {
+                                            sw_push_fffd(mut w)
+                                            had_errors = true
+                                        }
+                                        i += 4u64
+                                    }
+                                }
+                            }
+                        } else if gb18030_decode_two_sw(b - 0x81u8, b2, gb_hanzi, gb_sym, top_ptrs, top_offs, left_ptrs, left_offs, mut w) {
+                            i += 2u64
+                        } else {
+                            sw_push_fffd(mut w)
+                            had_errors = true
+                            i += if b2 >= 0x80u8 { 2u64 } else { 1u64 }
+                        }
+                    }
+                } else if b == 0x80u8 {
+                    sw_push_utf8_3(mut w, 0x20ACu32)
+                    i += 1u64
+                } else {
+                    sw_push_fffd(mut w)
+                    had_errors = true
+                    i += 1u64
+                }
+            }
+        }
+    }
+    (std.bytes.Bytes.into_str(move out) ?? "", had_errors)
+}
+
 priv fn gb18030_decode_chunk(mut st: Gb18030State, src: [u8], is_last: bool, mut out: str) -> bool {
     let had_errors: bool = false
     let replay: Vec<u8> = []
-    for i in 0u64..src.len {
+    let i: u64 = 0u64
+    let n: u64 = src.len
+    while i < n {
+        if st.first == 0u8 && src[i] < 0x80u8 {
+            let na: u64 = std.bytes.find_non_ascii(src, i, n)
+            str_push_ascii_run(mut out, src, i, na)
+            i = na
+            continue
+        }
         let b: u8 = src[i]
+        i += 1u64
         if gb18030_step_byte(mut st, b, mut out, mut replay) {
             had_errors = true
         }
@@ -1225,8 +1536,9 @@ priv fn big5_decode_chunk(mut st: LeadState, src: [u8], is_last: bool, mut out: 
         let b: u8 = src[i]
         if !st.has_lead {
             if b < 0x80u8 {
-                out.push_byte(b)
-                i += 1u64
+                let na: u64 = std.bytes.find_non_ascii(src, i, n)
+                str_push_ascii_run(mut out, src, i, na)
+                i = na
             } else if b >= 0x81u8 && b <= 0xFEu8 {
                 st.has_lead = true
                 st.lead_minus_offset = b - 0x81u8
@@ -1418,8 +1730,9 @@ priv fn euc_kr_decode_chunk(mut st: LeadState, src: [u8], is_last: bool, mut out
         let b: u8 = src[i]
         if !st.has_lead {
             if b < 0x80u8 {
-                out.push_byte(b)
-                i += 1u64
+                let na: u64 = std.bytes.find_non_ascii(src, i, n)
+                str_push_ascii_run(mut out, src, i, na)
+                i = na
             } else if b >= 0x81u8 && b <= 0xFEu8 {
                 st.has_lead = true
                 st.lead_minus_offset = b - 0x81u8

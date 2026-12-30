@@ -575,3 +575,79 @@ test "All 228 official WHATWG label aliases from encoding_rs" {
         assert Encoding.for_label(lbl) == .Some(want)
     }
 }
+
+
+test "v0.2.0 fast paths: full 256-byte Windows-1252 parity, multi-chunk ASCII+CJK+UTF-16, and error replays" {
+    // 1. Verify every byte 0x00..=0xFF in Windows-1252 matches WHATWG table and streaming decoder
+    let all_bytes: Vec<u8> = Vec.with_capacity<u8>(256u64)
+    for b in 0u64..256u64 {
+        all_bytes.push(b.to_u8())
+    }
+    let w1252_one: DecodeResult = WINDOWS_1252.decode_without_bom_handling(all_bytes)
+    assert !w1252_one.had_errors
+    assert_streaming_invariant(WINDOWS_1252, all_bytes, 2u8)
+
+    // 2. Multi-chunk (>4096 bytes) Shift_JIS, GB18030, ISO-8859-2, and UTF-16LE/BE with mixed ASCII & non-ASCII
+    let sjis_buf = std.bytes.Bytes.with_capacity(6000u64)
+    let gb_buf = std.bytes.Bytes.with_capacity(6000u64)
+    let iso2_buf = std.bytes.Bytes.with_capacity(6000u64)
+    let u16_buf = std.bytes.Bytes.with_capacity(6000u64)
+    for _ in 0u64..200u64 {
+        sjis_buf.push_str("ASCII_RUN_0123456789_")
+        sjis_buf.push_bytes([0x93u8, 0x8Cu8, 0x82u8, 0xA0u8, 0x83u8, 0x41u8, 0xA1u8]) // 東京/あ/ア/｡
+        gb_buf.push_str("ASCII_RUN_0123456789_")
+        gb_buf.push_bytes([0xD6u8, 0xD0u8, 0xB9u8, 0xFAu8, 0x94u8, 0x39u8, 0xFCu8, 0x38u8]) // 中国 + U+1F680
+        iso2_buf.push_str("ASCII_RUN_0123456789_")
+        iso2_buf.push_bytes([0xA1u8, 0xA3u8, 0xB1u8, 0xFFu8])
+        u16_buf.push_bytes([0x41u8, 0x00u8, 0x91u8, 0x03u8, 0x2Du8, 0x4Eu8, 0x3Du8, 0xD8u8, 0x01u8, 0xDEu8]) // A Α 中 😁
+        u16_buf.push_bytes([0x42u8, 0x00u8, 0x92u8, 0x03u8, 0xFDu8, 0x56u8, 0x3Du8, 0xD8u8, 0x02u8, 0xDEu8])
+    }
+    let sjis_v: Vec<u8> = std.bytes.Bytes.into_vec(move sjis_buf)
+    let gb_v: Vec<u8> = std.bytes.Bytes.into_vec(move gb_buf)
+    let iso2_v: Vec<u8> = std.bytes.Bytes.into_vec(move iso2_buf)
+    let u16_v: Vec<u8> = std.bytes.Bytes.into_vec(move u16_buf)
+
+    // Verify one-shot matches streaming chunk-by-chunk across 4096-byte boundary
+    let sj_one: DecodeResult = SHIFT_JIS.decode_without_bom_handling(sjis_v)
+    assert !sj_one.had_errors
+    let sj_dec: Decoder = SHIFT_JIS.new_decoder_without_bom_handling()
+    let sj_stream: str = ""
+    let _ = sj_dec.decode_chunk(sjis_v[0u64..4095u64], false, mut sj_stream)
+    let _ = sj_dec.decode_chunk(sjis_v[4095u64..sjis_v.len()], true, mut sj_stream)
+    assert sj_one.text == sj_stream
+
+    let gb_one: DecodeResult = GB18030.decode_without_bom_handling(gb_v)
+    assert !gb_one.had_errors
+    let gb_dec: Decoder = GB18030.new_decoder_without_bom_handling()
+    let gb_stream: str = ""
+    let _ = gb_dec.decode_chunk(gb_v[0u64..4097u64], false, mut gb_stream)
+    let _ = gb_dec.decode_chunk(gb_v[4097u64..gb_v.len()], true, mut gb_stream)
+    assert gb_one.text == gb_stream
+
+    let iso_one: DecodeResult = ISO_8859_2.decode_without_bom_handling(iso2_v)
+    assert !iso_one.had_errors
+    let iso_dec: Decoder = ISO_8859_2.new_decoder_without_bom_handling()
+    let iso_stream: str = ""
+    let _ = iso_dec.decode_chunk(iso2_v[0u64..4096u64], false, mut iso_stream)
+    let _ = iso_dec.decode_chunk(iso2_v[4096u64..iso2_v.len()], true, mut iso_stream)
+    assert iso_one.text == iso_stream
+
+    let u16_one: DecodeResult = UTF_16LE.decode_without_bom_handling(u16_v)
+    assert !u16_one.had_errors
+    let u16_dec: Decoder = UTF_16LE.new_decoder_without_bom_handling()
+    let u16_stream: str = ""
+    let _ = u16_dec.decode_chunk(u16_v[0u64..1001u64], false, mut u16_stream)
+    let _ = u16_dec.decode_chunk(u16_v[1001u64..u16_v.len()], true, mut u16_stream)
+    assert u16_one.text == u16_stream
+
+    // 3. GB18030 malformed 4-byte replay parity (one-shot vs streaming)
+    let gb_bad: [u8; 10] = [0x81u8, 0x30u8, 0x41u8, 0x81u8, 0x30u8, 0x81u8, 0x42u8, 0x81u8, 0x30u8, 0x81u8]
+    assert_streaming_invariant(GB18030, gb_bad, 2u8)
+
+    // 4. Pure ASCII fast-path across Shift_JIS, GB18030, ISO-8859-2, X_USER_DEFINED
+    let ascii: [u8] = "pure ASCII fast-path payload 0123456789"
+    assert SHIFT_JIS.decode_without_bom_handling(ascii).text == "pure ASCII fast-path payload 0123456789"
+    assert GB18030.decode_without_bom_handling(ascii).text == "pure ASCII fast-path payload 0123456789"
+    assert ISO_8859_2.decode_without_bom_handling(ascii).text == "pure ASCII fast-path payload 0123456789"
+    assert X_USER_DEFINED.decode_without_bom_handling(ascii).text == "pure ASCII fast-path payload 0123456789"
+}

@@ -1,6 +1,73 @@
 // WHATWG UTF-8 and UTF-16LE/UTF-16BE streaming decoders and encoders.
 namespace xml_encoding.encoding
 
+// ============================================================================
+// Fast UTF-8 encoding helpers shared across all decoders
+// ============================================================================
+
+@inline
+priv fn sw_push_utf8_2(mut w: std.bytes.SpareWriter, cp: u32) {
+    w.push((0xC0u32 | (cp >> 6u32)).to_u8())
+    w.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+}
+
+@inline
+priv fn sw_push_utf8_3(mut w: std.bytes.SpareWriter, cp: u32) {
+    w.push((0xE0u32 | (cp >> 12u32)).to_u8())
+    w.push((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+    w.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+}
+
+@inline
+priv fn sw_push_utf8_4(mut w: std.bytes.SpareWriter, cp: u32) {
+    w.push((0xF0u32 | (cp >> 18u32)).to_u8())
+    w.push((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+    w.push((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+    w.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+}
+
+@inline
+priv fn sw_push_utf8_bmp(mut w: std.bytes.SpareWriter, cp: u32) {
+    if cp >= 0x800u32 {
+        sw_push_utf8_3(mut w, cp)
+    } else if cp >= 0x80u32 {
+        sw_push_utf8_2(mut w, cp)
+    } else {
+        w.push(cp.to_u8())
+    }
+}
+
+@inline
+priv fn sw_push_fffd(mut w: std.bytes.SpareWriter) {
+    w.push(0xEFu8)
+    w.push(0xBFu8)
+    w.push(0xBDu8)
+}
+
+@inline
+priv fn str_push_ascii_run(mut out: str, src: [u8], start: u64, end: u64) {
+    let run: u64 = end - start
+    if run >= 8u64 {
+        out.push_utf8(src[start..end]) catch {
+            std.Malformed { .. } => {
+                for k in start..end {
+                    let b: u8 = src[k]
+                    if b < 128u8 {
+                        out.push_byte(b)
+                    }
+                }
+            },
+        }
+    } else {
+        for k in start..end {
+            let b: u8 = src[k]
+            if b < 128u8 {
+                out.push_byte(b)
+            }
+        }
+    }
+}
+
 /// Streaming state for the WHATWG UTF-8 decoder (maximal subpart of ill-formed subsequence).
 @derive(Copy, Eq)
 priv struct Utf8State {
@@ -26,11 +93,12 @@ priv fn utf8_decode_chunk(mut st: Utf8State, src: [u8], is_last: bool, mut out: 
     let i: u64 = 0u64
     let n: u64 = src.len
     while i < n {
-        let b: u8 = src[i]
         if st.bytes_needed == 0u8 {
+            let b: u8 = src[i]
             if b <= 0x7Fu8 {
-                out.push_byte(b)
-                i += 1u64
+                let na: u64 = std.bytes.find_non_ascii(src, i, n)
+                str_push_ascii_run(mut out, src, i, na)
+                i = na
             } else if b >= 0xC2u8 && b <= 0xDFu8 {
                 st.bytes_needed = 1u8
                 st.code_point = (b & 0x1Fu8).to_u32()
@@ -54,27 +122,30 @@ priv fn utf8_decode_chunk(mut st: Utf8State, src: [u8], is_last: bool, mut out: 
                 had_errors = true
                 i += 1u64
             }
-        } else if b < st.lower_boundary || b > st.upper_boundary {
-            st.code_point = 0u32
-            st.bytes_needed = 0u8
-            st.bytes_seen = 0u8
-            st.lower_boundary = 0x80u8
-            st.upper_boundary = 0xBFu8
-            std.text.push_scalar(mut out, 0xFFFDu32)
-            had_errors = true
-            // Reprocess `b` per WHATWG UTF-8 decoder specification (do not increment `i`).
         } else {
-            st.lower_boundary = 0x80u8
-            st.upper_boundary = 0xBFu8
-            st.code_point = (st.code_point << 6u32) | (b & 0x3Fu8).to_u32()
-            st.bytes_seen += 1u8
-            i += 1u64
-            if st.bytes_seen == st.bytes_needed {
-                let cp: u32 = st.code_point
+            let b: u8 = src[i]
+            if b < st.lower_boundary || b > st.upper_boundary {
                 st.code_point = 0u32
                 st.bytes_needed = 0u8
                 st.bytes_seen = 0u8
-                std.text.push_scalar(mut out, cp)
+                st.lower_boundary = 0x80u8
+                st.upper_boundary = 0xBFu8
+                std.text.push_scalar(mut out, 0xFFFDu32)
+                had_errors = true
+                // Reprocess `b` per WHATWG UTF-8 decoder specification (do not increment `i`).
+            } else {
+                st.lower_boundary = 0x80u8
+                st.upper_boundary = 0xBFu8
+                st.code_point = (st.code_point << 6u32) | (b & 0x3Fu8).to_u32()
+                st.bytes_seen += 1u8
+                i += 1u64
+                if st.bytes_seen == st.bytes_needed {
+                    let cp: u32 = st.code_point
+                    st.code_point = 0u32
+                    st.bytes_needed = 0u8
+                    st.bytes_seen = 0u8
+                    std.text.push_scalar(mut out, cp)
+                }
             }
         }
     }
@@ -88,6 +159,23 @@ priv fn utf8_decode_chunk(mut st: Utf8State, src: [u8], is_last: bool, mut out: 
         had_errors = true
     }
     had_errors
+}
+
+/// Fast one-shot WHATWG UTF-8 decoder: SIMD zero-error fast path, WHATWG maximal-subpart fallback.
+priv fn utf8_decode_oneshot(src: [u8]) -> (str, bool) {
+    if src.len == 0u64 {
+        return ("", false)
+    }
+    let valid: Option<str> = try { .Some(std.text.from_utf8_slice(src)?) } catch { std.Malformed { .. } => .None }
+    match valid {
+        .Some(s) => (s, false),
+        .None => {
+            let st: Utf8State = new_utf8_state()
+            let out: str = std.text.with_capacity(src.len + 16u64)
+            let err: bool = utf8_decode_chunk(mut st, src, true, mut out)
+            (out, err)
+        },
+    }
 }
 
 /// Streaming state for the WHATWG UTF-16LE / UTF-16BE decoder.
@@ -146,22 +234,45 @@ priv fn utf16_process_unit(mut st: Utf16State, cu: u16, mut out: str) -> bool {
 
 priv fn utf16_decode_chunk(mut st: Utf16State, src: [u8], is_last: bool, mut out: str) -> bool {
     let had_errors: bool = false
-    for i in 0u64..src.len {
+    let i: u64 = 0u64
+    let n: u64 = src.len
+    if st.has_lead_byte && i < n {
+        st.has_lead_byte = false
         let b: u8 = src[i]
-        if !st.has_lead_byte {
-            st.lead_byte = b
-            st.has_lead_byte = true
+        i += 1u64
+        let cu: u16 = if st.be {
+            (st.lead_byte.to_u16() << 8u16) | b.to_u16()
         } else {
-            st.has_lead_byte = false
-            let cu: u16 = if st.be {
-                (st.lead_byte.to_u16() << 8u16) | b.to_u16()
-            } else {
-                (b.to_u16() << 8u16) | st.lead_byte.to_u16()
-            }
-            if utf16_process_unit(mut st, cu, mut out) {
+            (b.to_u16() << 8u16) | st.lead_byte.to_u16()
+        }
+        if utf16_process_unit(mut st, cu, mut out) {
+            had_errors = true
+        }
+    }
+    if !st.be {
+        while i + 2u64 <= n {
+            let cu: u16 = std.bytes.load_u16_le(src, i)
+            i += 2u64
+            if st.lead_surrogate == 0u16 && (cu & 0xF800u16) != 0xD800u16 {
+                std.text.push_scalar(mut out, cu.to_u32())
+            } else if utf16_process_unit(mut st, cu, mut out) {
                 had_errors = true
             }
         }
+    } else {
+        while i + 2u64 <= n {
+            let cu: u16 = std.bytes.load_u16_be(src, i)
+            i += 2u64
+            if st.lead_surrogate == 0u16 && (cu & 0xF800u16) != 0xD800u16 {
+                std.text.push_scalar(mut out, cu.to_u32())
+            } else if utf16_process_unit(mut st, cu, mut out) {
+                had_errors = true
+            }
+        }
+    }
+    if i < n {
+        st.lead_byte = src[i]
+        st.has_lead_byte = true
     }
     if is_last && (st.lead_surrogate != 0u16 || st.has_lead_byte) {
         st.lead_surrogate = 0u16
@@ -170,6 +281,95 @@ priv fn utf16_decode_chunk(mut st: Utf16State, src: [u8], is_last: bool, mut out
         had_errors = true
     }
     had_errors
+}
+
+/// Fast one-shot WHATWG UTF-16LE / UTF-16BE decoder: single allocation, 2-byte stride, direct SpareWriter UTF-8.
+priv fn utf16_decode_oneshot(src: [u8], be: bool) -> (str, bool) {
+    let n: u64 = src.len
+    if n == 0u64 {
+        return ("", false)
+    }
+    let max_out: u64 = (n >> 1u64) * 3u64 + 6u64
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(max_out)
+    let had_errors: bool = false
+    let _ = out.write_spare(max_out) { w =>
+        let i: u64 = 0u64
+        let pairs_end: u64 = n & 0xFFFF_FFFF_FFFF_FFFEu64
+        let ended_with_high: bool = false
+        if !be {
+            while i < pairs_end {
+                let cu: u16 = std.bytes.load_u16_le(src, i)
+                i += 2u64
+                if (cu & 0xF800u16) != 0xD800u16 {
+                    if cu >= 0x0800u16 {
+                        sw_push_utf8_3(mut w, cu.to_u32())
+                    } else if cu >= 0x0080u16 {
+                        sw_push_utf8_2(mut w, cu.to_u32())
+                    } else {
+                        w.push(cu.to_u8())
+                    }
+                } else if (cu & 0xFC00u16) == 0xD800u16 {
+                    if i < pairs_end {
+                        let cu2: u16 = std.bytes.load_u16_le(src, i)
+                        if (cu2 & 0xFC00u16) == 0xDC00u16 {
+                            i += 2u64
+                            let cp: u32 = 0x10000u32 + ((cu - 0xD800u16).to_u32() << 10u32) + (cu2 - 0xDC00u16).to_u32()
+                            sw_push_utf8_4(mut w, cp)
+                        } else {
+                            sw_push_fffd(mut w)
+                            had_errors = true
+                        }
+                    } else {
+                        sw_push_fffd(mut w)
+                        had_errors = true
+                        ended_with_high = true
+                    }
+                } else {
+                    sw_push_fffd(mut w)
+                    had_errors = true
+                }
+            }
+        } else {
+            while i < pairs_end {
+                let cu: u16 = std.bytes.load_u16_be(src, i)
+                i += 2u64
+                if (cu & 0xF800u16) != 0xD800u16 {
+                    if cu >= 0x0800u16 {
+                        sw_push_utf8_3(mut w, cu.to_u32())
+                    } else if cu >= 0x0080u16 {
+                        sw_push_utf8_2(mut w, cu.to_u32())
+                    } else {
+                        w.push(cu.to_u8())
+                    }
+                } else if (cu & 0xFC00u16) == 0xD800u16 {
+                    if i < pairs_end {
+                        let cu2: u16 = std.bytes.load_u16_be(src, i)
+                        if (cu2 & 0xFC00u16) == 0xDC00u16 {
+                            i += 2u64
+                            let cp: u32 = 0x10000u32 + ((cu - 0xD800u16).to_u32() << 10u32) + (cu2 - 0xDC00u16).to_u32()
+                            sw_push_utf8_4(mut w, cp)
+                        } else {
+                            sw_push_fffd(mut w)
+                            had_errors = true
+                        }
+                    } else {
+                        sw_push_fffd(mut w)
+                        had_errors = true
+                        ended_with_high = true
+                    }
+                } else {
+                    sw_push_fffd(mut w)
+                    had_errors = true
+                }
+            }
+        }
+        if !ended_with_high && pairs_end < n {
+            sw_push_fffd(mut w)
+            had_errors = true
+        }
+    }
+    let text: str = std.bytes.Bytes.into_str(move out) ?? ""
+    (text, had_errors)
 }
 
 /// Encodes a valid Blood `str` directly to UTF-8 bytes.

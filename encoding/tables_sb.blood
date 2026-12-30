@@ -15,14 +15,21 @@ priv const B64_LUT: [u8; 128] = [
     51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8, 58u8, 59u8, 60u8, 61u8, 0u8, 0u8, 0u8, 0u8, 0u8,
 ]
 
+/// O(1) lookup of a packed base-64 16-bit entry on a borrowed `[u8]` slice (3 ASCII bytes per `u16`).
+@inline
+priv fn tbl_u16_slice(bs: [u8], idx: u64) -> u16 {
+    let off: u64 = idx * 3u64
+    let b2: u32 = B64_LUT[(bs[off + 2u64] & 127u8).to_u64()].to_u32()
+    let b1: u32 = B64_LUT[(bs[off + 1u64] & 127u8).to_u64()].to_u32()
+    let b0: u32 = B64_LUT[(bs[off] & 127u8).to_u64()].to_u32()
+    ((b0 << 12u32) | (b1 << 6u32) | b2).to_u16()
+}
+
 /// O(1) lookup of a packed base-64 16-bit entry (3 ASCII bytes per `u16`).
 @inline
 priv fn tbl_u16(tbl: str, idx: u64) -> u16 {
-    let off: u64 = idx * 3u64
-    let b0: u32 = B64_LUT[(tbl.byte(off) & 127u8).to_u64()].to_u32()
-    let b1: u32 = B64_LUT[(tbl.byte(off + 1u64) & 127u8).to_u64()].to_u32()
-    let b2: u32 = B64_LUT[(tbl.byte(off + 2u64) & 127u8).to_u64()].to_u32()
-    ((b0 << 12u32) | (b1 << 6u32) | b2).to_u16()
+    let bs: [u8] = tbl
+    tbl_u16_slice(bs, idx)
 }
 
 @inline
@@ -32,11 +39,12 @@ priv fn tbl_len(tbl: str) -> u64 {
 
 /// Binary search in a sorted packed `u16` table.
 priv fn tbl_bsearch(tbl: str, needle: u16) -> Option<u64> {
+    let bs: [u8] = tbl
     let lo: u64 = 0u64
-    let hi: u64 = tbl_len(tbl)
+    let hi: u64 = bs.len / 3u64
     while lo < hi {
         let mid: u64 = lo + ((hi - lo) >> 1u64)
-        let v: u16 = tbl_u16(tbl, mid)
+        let v: u16 = tbl_u16_slice(bs, mid)
         if v == needle {
             return .Some(mid)
         } else if v < needle {
@@ -48,15 +56,15 @@ priv fn tbl_bsearch(tbl: str, needle: u16) -> Option<u64> {
     .None
 }
 
-/// Range map helper matching `encoding_rs::data::map_with_ranges` over `n` entries.
-priv fn tbl_map_ranges_n(haystack: str, n: u64, other: str, needle: u16) -> u16 {
+/// Range map helper matching `encoding_rs::data::map_with_ranges` over `n` entries on `[u8]` slices.
+priv fn tbl_map_ranges_slices_n(hbs: [u8], n: u64, obs: [u8], needle: u16) -> u16 {
     let lo: u64 = 0u64
     let hi: u64 = n
     while lo < hi {
         let mid: u64 = lo + ((hi - lo) >> 1u64)
-        let v: u16 = tbl_u16(haystack, mid)
+        let v: u16 = tbl_u16_slice(hbs, mid)
         if v == needle {
-            return tbl_u16(other, mid)
+            return tbl_u16_slice(obs, mid)
         } else if v < needle {
             lo = mid + 1u64
         } else {
@@ -64,23 +72,40 @@ priv fn tbl_map_ranges_n(haystack: str, n: u64, other: str, needle: u16) -> u16 
         }
     }
     let idx: u64 = lo - 1u64
-    tbl_u16(other, idx) + (needle - tbl_u16(haystack, idx))
+    tbl_u16_slice(obs, idx) + (needle - tbl_u16_slice(hbs, idx))
+}
+
+/// Range map helper over full `[u8]` slices.
+@inline
+priv fn tbl_map_ranges_slices(hbs: [u8], obs: [u8], needle: u16) -> u16 {
+    tbl_map_ranges_slices_n(hbs, hbs.len / 3u64, obs, needle)
+}
+
+/// Range map helper matching `encoding_rs::data::map_with_ranges` over `n` entries.
+priv fn tbl_map_ranges_n(haystack: str, n: u64, other: str, needle: u16) -> u16 {
+    let hbs: [u8] = haystack
+    let obs: [u8] = other
+    tbl_map_ranges_slices_n(hbs, n, obs, needle)
 }
 
 /// Range map helper over the full `haystack` length.
 @inline
 priv fn tbl_map_ranges(haystack: str, other: str, needle: u16) -> u16 {
-    tbl_map_ranges_n(haystack, tbl_len(haystack), other, needle)
+    let hbs: [u8] = haystack
+    let obs: [u8] = other
+    tbl_map_ranges_slices_n(hbs, hbs.len / 3u64, obs, needle)
 }
 
 /// Range map helper matching `encoding_rs::data::map_with_unsorted_ranges`.
 priv fn tbl_map_unsorted_ranges(haystack: str, other: str, needle: u16) -> Option<u16> {
-    let n: u64 = tbl_len(haystack)
+    let hbs: [u8] = haystack
+    let obs: [u8] = other
+    let n: u64 = hbs.len / 3u64
     for i in 0u64..n {
-        let start: u16 = tbl_u16(other, i)
-        let end: u16 = tbl_u16(other, i + 1u64)
+        let start: u16 = tbl_u16_slice(obs, i)
+        let end: u16 = tbl_u16_slice(obs, i + 1u64)
         let length: u16 = end - start
-        let h: u16 = tbl_u16(haystack, i)
+        let h: u16 = tbl_u16_slice(hbs, i)
         if needle >= h {
             let offset: u16 = needle - h
             if offset < length {
@@ -93,8 +118,9 @@ priv fn tbl_map_unsorted_ranges(haystack: str, other: str, needle: u16) -> Optio
 
 /// Linear search in `[start..end)` of a packed `u16` table, returning offset from `start`.
 priv fn tbl_find_range(tbl: str, start: u64, end: u64, needle: u16) -> Option<u64> {
+    let bs: [u8] = tbl
     for i in start..end {
-        if tbl_u16(tbl, i) == needle {
+        if tbl_u16_slice(bs, i) == needle {
             return .Some(i - start)
         }
     }

@@ -37,34 +37,119 @@ priv fn single_byte_table(enc: Encoding) -> Option<str> {
 
 /// Decodes a chunk using a single-byte WHATWG encoding (`0x0000` entries map to `U+FFFD`).
 priv fn single_byte_decode_chunk(enc: Encoding, src: [u8], mut out: str) -> bool {
+    if enc is .Windows1252 {
+        std.text.push_windows_1252(mut out, src)
+        return false
+    }
+    let n: u64 = src.len
+    if n == 0u64 {
+        return false
+    }
     if enc is .XUserDefined {
-        for i in 0u64..src.len {
+        let i: u64 = 0u64
+        while i < n {
             let b: u8 = src[i]
             if b < 0x80u8 {
-                out.push_byte(b)
+                let na: u64 = std.bytes.find_non_ascii(src, i, n)
+                str_push_ascii_run(mut out, src, i, na)
+                i = na
             } else {
                 std.text.push_scalar(mut out, b.to_u32() + 0xF700u32)
+                i += 1u64
             }
         }
         return false
     }
     let .Some(tbl) = single_byte_table(enc) else { return false }
+    let tb: [u8] = tbl
     let had_errors: bool = false
-    for i in 0u64..src.len {
+    let i: u64 = 0u64
+    while i < n {
         let b: u8 = src[i]
         if b < 0x80u8 {
-            out.push_byte(b)
+            let na: u64 = std.bytes.find_non_ascii(src, i, n)
+            str_push_ascii_run(mut out, src, i, na)
+            i = na
         } else {
-            let cp: u16 = tbl_u16(tbl, (b - 0x80u8).to_u64())
+            let cp: u16 = tbl_u16_slice(tb, (b - 0x80u8).to_u64())
             if cp == 0u16 {
                 std.text.push_scalar(mut out, 0xFFFDu32)
                 had_errors = true
             } else {
                 std.text.push_scalar(mut out, cp.to_u32())
             }
+            i += 1u64
         }
     }
     had_errors
+}
+
+/// Fast one-shot single-byte WHATWG decoder with SIMD ASCII bulk-copy and SpareWriter UTF-8 emission.
+priv fn single_byte_decode_oneshot(enc: Encoding, src: [u8]) -> (str, bool) {
+    if enc is .Windows1252 {
+        return (std.text.from_windows_1252(src), false)
+    }
+    let n: u64 = src.len
+    if n == 0u64 {
+        return ("", false)
+    }
+    let first_na: u64 = std.bytes.find_non_ascii(src, 0u64, n)
+    if first_na == n {
+        return (std.text.from_utf8_slice(src) ?? "", false)
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + (n >> 2u64) + 16u64)
+    if first_na > 0u64 {
+        out.push_bytes(src[0u64..first_na])
+    }
+    if enc is .XUserDefined {
+        let i: u64 = first_na
+        while i < n {
+            let lim: u64 = if n - i > 4096u64 { i + 4096u64 } else { n }
+            let max_add: u64 = (lim - i) * 3u64
+            let _ = out.write_spare(max_add) { w =>
+                while i < lim {
+                    let b: u8 = src[i]
+                    if b < 0x80u8 {
+                        let na: u64 = std.bytes.find_non_ascii(src, i, lim)
+                        w.push_bytes(src[i..na])
+                        i = na
+                    } else {
+                        sw_push_utf8_3(mut w, b.to_u32() + 0xF700u32)
+                        i += 1u64
+                    }
+                }
+            }
+        }
+        return (std.bytes.Bytes.into_str(move out) ?? "", false)
+    }
+    let .Some(tbl) = single_byte_table(enc) else { return ("", false) }
+    let tb: [u8] = tbl
+    let had_errors: bool = false
+    let i: u64 = first_na
+    while i < n {
+        let lim: u64 = if n - i > 4096u64 { i + 4096u64 } else { n }
+        let max_add: u64 = (lim - i) * 3u64
+        let _ = out.write_spare(max_add) { w =>
+            while i < lim {
+                let b: u8 = src[i]
+                if b < 0x80u8 {
+                    let na: u64 = std.bytes.find_non_ascii(src, i, lim)
+                    w.push_bytes(src[i..na])
+                    i = na
+                } else {
+                    let cp: u16 = tbl_u16_slice(tb, (b - 0x80u8).to_u64())
+                    if cp == 0u16 {
+                        sw_push_fffd(mut w)
+                        had_errors = true
+                    } else {
+                        sw_push_utf8_bmp(mut w, cp.to_u32())
+                    }
+                    i += 1u64
+                }
+            }
+        }
+    }
+    (std.bytes.Bytes.into_str(move out) ?? "", had_errors)
 }
 
 /// Maps one Unicode scalar to a single byte in `enc`, or `.None` if unmappable.

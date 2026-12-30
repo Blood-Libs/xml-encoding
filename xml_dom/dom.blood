@@ -97,71 +97,74 @@ pub fn Document.node_type_of(doc: Document, id: NodeId) -> NodeType {
 }
 
 pub fn Document.parent_id(doc: Document, id: NodeId) -> Option<NodeId> {
-    doc.nodes[id.index].parent
+    u32_to_opt_node_id(doc.nodes[id.index].parent)
 }
 
 pub fn Document.first_child_id(doc: Document, id: NodeId) -> Option<NodeId> {
-    doc.nodes[id.index].first_child
+    u32_to_opt_node_id(doc.nodes[id.index].first_child)
 }
 
 pub fn Document.last_child_id(doc: Document, id: NodeId) -> Option<NodeId> {
-    doc.nodes[id.index].last_child
+    u32_to_opt_node_id(doc.nodes[id.index].last_child)
 }
 
 pub fn Document.prev_sibling_id(doc: Document, id: NodeId) -> Option<NodeId> {
-    doc.nodes[id.index].prev_sibling
+    u32_to_opt_node_id(doc.nodes[id.index].prev_sibling)
 }
 
 pub fn Document.next_sibling_id(doc: Document, id: NodeId) -> Option<NodeId> {
-    doc.nodes[id.index].next_sibling
+    u32_to_opt_node_id(doc.nodes[id.index].next_sibling)
 }
 
 pub fn Document.tag_name_of(doc: Document, id: NodeId) -> ExpandedName {
-    let ns: Option<str> = match doc.nodes[id.index].namespace_idx {
-        .Some(idx) => .Some(doc.namespaces[idx].uri.clone()),
-        .None => .None,
+    let idx: u64 = id.index
+    let ns_idx: u32 = doc.nodes[idx].namespace_idx
+    let ns: Option<str> = if ns_idx != NONE_U32 {
+        .Some(doc.namespaces[ns_idx.to_u64()].uri.clone())
+    } else {
+        .None
     }
     ExpandedName {
         ns,
-        local: doc.nodes[id.index].local.clone(),
+        local: doc_node_main_str(doc, idx),
     }
 }
 
 pub fn Document.qname_of(doc: Document, id: NodeId) -> str {
-    let local: str = doc.nodes[id.index].local.clone()
-    match doc.nodes[id.index].prefix {
-        .Some(p) => "$p:$local",
-        .None => local,
+    let idx: u64 = id.index
+    let local: str = doc_node_main_str(doc, idx)
+    if (doc.nodes[idx].flags & NODE_FLAG_HAS_PREFIX) != 0u8 {
+        let p: str = doc_node_extra_str(doc, idx)
+        "$p:$local"
+    } else {
+        local
     }
 }
 
 pub fn Document.attribute_of(doc: Document, id: NodeId, name: str) -> Option<str> {
-    let a0: u64 = doc.nodes[id.index].attr_start
-    let a1: u64 = doc.nodes[id.index].attr_end
+    let a0: u64 = doc.nodes[id.index].attr_start.to_u64()
+    let a1: u64 = doc.nodes[id.index].attr_end.to_u64()
     for k in a0..a1 {
-        if doc.attributes[k].namespace_idx is .None && doc.attributes[k].local == name {
-            return .Some(doc.attributes[k].value.clone())
+        let a: AttrRecord = doc.attributes[k]
+        if a.namespace_idx == NONE_U32 && doc_attr_local_eq(doc, a, name) {
+            return .Some(doc_attr_val_str(doc, a))
         }
     }
     .None
 }
 
 pub fn Document.attribute_ns_of(doc: Document, id: NodeId, ns: str, local: str) -> Option<str> {
-    let a0: u64 = doc.nodes[id.index].attr_start
-    let a1: u64 = doc.nodes[id.index].attr_end
+    let a0: u64 = doc.nodes[id.index].attr_start.to_u64()
+    let a1: u64 = doc.nodes[id.index].attr_end.to_u64()
     for k in a0..a1 {
-        if doc.attributes[k].local == local {
-            match doc.attributes[k].namespace_idx {
-                .Some(idx) => {
-                    if doc.namespaces[idx].uri == ns {
-                        return .Some(doc.attributes[k].value.clone())
-                    }
-                },
-                .None => {
-                    if ns.is_empty() {
-                        return .Some(doc.attributes[k].value.clone())
-                    }
-                },
+        let a: AttrRecord = doc.attributes[k]
+        if doc_attr_local_eq(doc, a, local) {
+            if a.namespace_idx != NONE_U32 {
+                if doc.namespaces[a.namespace_idx.to_u64()].uri == ns {
+                    return .Some(doc_attr_val_str(doc, a))
+                }
+            } else if ns.is_empty() {
+                return .Some(doc_attr_val_str(doc, a))
             }
         }
     }
@@ -170,18 +173,18 @@ pub fn Document.attribute_ns_of(doc: Document, id: NodeId, ns: str, local: str) 
 
 pub fn Document.children_ids(doc: Document, id: NodeId) -> Vec<NodeId> {
     let res: Vec<NodeId> = []
-    let cur: Option<NodeId> = doc.nodes[id.index].first_child
-    while cur is .Some(cid) {
-        res.push(cid)
-        cur = doc.nodes[cid.index].next_sibling
+    let cur: u32 = doc.nodes[id.index].first_child
+    while cur != NONE_U32 {
+        res.push(NodeId.new(cur.to_u64()))
+        cur = doc.nodes[cur.to_u64()].next_sibling
     }
     res
 }
 
 pub fn Document.descendant_ids(doc: Document, id: NodeId) -> Vec<NodeId> {
     // Nodes are stored in strict document pre-order; subtree ends at `next_subtree` (or end of parent subtree).
-    let res: Vec<NodeId> = []
     let stop: u64 = subtree_end_index(doc, id)
+    let res: Vec<NodeId> = Vec.with_capacity<NodeId>(stop - id.index)
     for idx in id.index..stop {
         res.push(NodeId.new(idx))
     }
@@ -189,33 +192,37 @@ pub fn Document.descendant_ids(doc: Document, id: NodeId) -> Vec<NodeId> {
 }
 
 priv fn subtree_end_index(doc: Document, id: NodeId) -> u64 {
-    let cur: Option<NodeId> = .Some(id)
-    while cur is .Some(cid) {
-        if doc.nodes[cid.index].next_subtree is .Some(ns) {
-            return ns.index
+    let cur: u32 = id.index.to_u32()
+    while cur != NONE_U32 {
+        let ns: u32 = doc.nodes[cur.to_u64()].next_subtree
+        if ns != NONE_U32 {
+            return ns.to_u64()
         }
-        cur = doc.nodes[cid.index].parent
+        cur = doc.nodes[cur.to_u64()].parent
     }
     doc.nodes.len()
 }
 
 pub fn Document.ancestor_ids(doc: Document, id: NodeId) -> Vec<NodeId> {
     let res: Vec<NodeId> = []
-    let cur: Option<NodeId> = .Some(id)
-    while cur is .Some(cid) {
-        res.push(cid)
-        cur = doc.nodes[cid.index].parent
+    let cur: u32 = id.index.to_u32()
+    while cur != NONE_U32 {
+        res.push(NodeId.new(cur.to_u64()))
+        cur = doc.nodes[cur.to_u64()].parent
     }
     res
 }
 
 pub fn Document.text_of(doc: Document, id: NodeId) -> Option<str> {
-    match doc.nodes[id.index].node_type {
-        .Text | .Comment => .Some(doc.nodes[id.index].text.clone()),
+    let idx: u64 = id.index
+    match doc.nodes[idx].node_type {
+        .Text | .Comment => .Some(doc_node_main_str(doc, idx)),
         .Element => {
-            if doc.nodes[id.index].first_child is .Some(fc) {
-                if doc.nodes[fc.index].node_type is .Text {
-                    return .Some(doc.nodes[fc.index].text.clone())
+            let fc: u32 = doc.nodes[idx].first_child
+            if fc != NONE_U32 {
+                let fidx: u64 = fc.to_u64()
+                if doc.nodes[fidx].node_type is .Text {
+                    return .Some(doc_node_main_str(doc, fidx))
                 }
             }
             .None
@@ -225,23 +232,23 @@ pub fn Document.text_of(doc: Document, id: NodeId) -> Option<str> {
 }
 
 pub fn Document.descendant_text_of(doc: Document, id: NodeId) -> str {
-    if doc.nodes[id.index].node_type is .Text {
-        return doc.nodes[id.index].text.clone()
+    let idx0: u64 = id.index
+    let nt: NodeType = doc.nodes[idx0].node_type
+    if nt is .Text | .Comment {
+        return doc_node_main_str(doc, idx0)
     }
-    if doc.nodes[id.index].node_type is .Comment {
-        return doc.nodes[id.index].text.clone()
-    }
-    if doc.nodes[id.index].node_type is .PI {
-        return match doc.nodes[id.index].pi_value {
-            .Some(v) => v.clone(),
-            .None => "",
+    if nt is .PI {
+        return if (doc.nodes[idx0].flags & NODE_FLAG_HAS_PI_VAL) != 0u8 {
+            doc_node_extra_str(doc, idx0)
+        } else {
+            ""
         }
     }
     let out: str = ""
     let stop: u64 = subtree_end_index(doc, id)
-    for idx in id.index..stop {
+    for idx in idx0..stop {
         if doc.nodes[idx].node_type is .Text {
-            out.push(doc.nodes[idx].text)
+            doc_push_node_main(doc, idx, mut out)
         }
     }
     out
@@ -276,38 +283,28 @@ pub fn Node.is_pi(n: Node) -> bool {
 }
 
 pub fn Node.parent(n: Node) -> Option<Node> {
-    match n.doc.nodes[n.id.index].parent {
-        .Some(pid) => .Some(Node { doc: n.doc, id: pid }),
-        .None => .None,
-    }
+    let pid: u32 = n.doc.nodes[n.id.index].parent
+    if pid != NONE_U32 { .Some(Node { doc: n.doc, id: NodeId.new(pid.to_u64()) }) } else { .None }
 }
 
 pub fn Node.first_child(n: Node) -> Option<Node> {
-    match n.doc.nodes[n.id.index].first_child {
-        .Some(cid) => .Some(Node { doc: n.doc, id: cid }),
-        .None => .None,
-    }
+    let cid: u32 = n.doc.nodes[n.id.index].first_child
+    if cid != NONE_U32 { .Some(Node { doc: n.doc, id: NodeId.new(cid.to_u64()) }) } else { .None }
 }
 
 pub fn Node.last_child(n: Node) -> Option<Node> {
-    match n.doc.nodes[n.id.index].last_child {
-        .Some(cid) => .Some(Node { doc: n.doc, id: cid }),
-        .None => .None,
-    }
+    let cid: u32 = n.doc.nodes[n.id.index].last_child
+    if cid != NONE_U32 { .Some(Node { doc: n.doc, id: NodeId.new(cid.to_u64()) }) } else { .None }
 }
 
 pub fn Node.prev_sibling(n: Node) -> Option<Node> {
-    match n.doc.nodes[n.id.index].prev_sibling {
-        .Some(sid) => .Some(Node { doc: n.doc, id: sid }),
-        .None => .None,
-    }
+    let sid: u32 = n.doc.nodes[n.id.index].prev_sibling
+    if sid != NONE_U32 { .Some(Node { doc: n.doc, id: NodeId.new(sid.to_u64()) }) } else { .None }
 }
 
 pub fn Node.next_sibling(n: Node) -> Option<Node> {
-    match n.doc.nodes[n.id.index].next_sibling {
-        .Some(sid) => .Some(Node { doc: n.doc, id: sid }),
-        .None => .None,
-    }
+    let sid: u32 = n.doc.nodes[n.id.index].next_sibling
+    if sid != NONE_U32 { .Some(Node { doc: n.doc, id: NodeId.new(sid.to_u64()) }) } else { .None }
 }
 
 pub fn Node.first_element_child(n: Node) -> Option<Node> {
@@ -355,22 +352,22 @@ pub fn Node.prev_sibling_element(n: Node) -> Option<Node> {
 }
 
 pub fn Node.has_children(n: Node) -> bool {
-    n.doc.nodes[n.id.index].first_child is .Some(_)
+    n.doc.nodes[n.id.index].first_child != NONE_U32
 }
 
 pub fn Node.children(n: Node) -> Vec<Node> {
     let res: Vec<Node> = []
-    let cur: Option<NodeId> = n.doc.nodes[n.id.index].first_child
-    while cur is .Some(cid) {
-        res.push(Node { doc: n.doc, id: cid })
-        cur = n.doc.nodes[cid.index].next_sibling
+    let cur: u32 = n.doc.nodes[n.id.index].first_child
+    while cur != NONE_U32 {
+        res.push(Node { doc: n.doc, id: NodeId.new(cur.to_u64()) })
+        cur = n.doc.nodes[cur.to_u64()].next_sibling
     }
     res
 }
 
 pub fn Node.descendants(n: Node) -> Vec<Node> {
-    let res: Vec<Node> = []
     let stop: u64 = subtree_end_index(n.doc, n.id)
+    let res: Vec<Node> = Vec.with_capacity<Node>(stop - n.id.index)
     for idx in n.id.index..stop {
         res.push(Node { doc: n.doc, id: NodeId.new(idx) })
     }
@@ -379,10 +376,10 @@ pub fn Node.descendants(n: Node) -> Vec<Node> {
 
 pub fn Node.ancestors(n: Node) -> Vec<Node> {
     let res: Vec<Node> = []
-    let cur: Option<NodeId> = .Some(n.id)
-    while cur is .Some(cid) {
-        res.push(Node { doc: n.doc, id: cid })
-        cur = n.doc.nodes[cid.index].parent
+    let cur: u32 = n.id.index.to_u32()
+    while cur != NONE_U32 {
+        res.push(Node { doc: n.doc, id: NodeId.new(cur.to_u64()) })
+        cur = n.doc.nodes[cur.to_u64()].parent
     }
     res
 }
@@ -392,16 +389,20 @@ pub fn Node.tag_name(n: Node) -> ExpandedName {
 }
 
 pub fn Node.has_tag_name(n: Node, local: str) -> bool {
-    n.is_element() && n.doc.nodes[n.id.index].local == local
+    let idx: u64 = n.id.index
+    (n.doc.nodes[idx].node_type is .Element) && doc_node_main_eq(n.doc, idx, local)
 }
 
 pub fn Node.has_tag_name_ns(n: Node, ns: str, local: str) -> bool {
-    if !n.is_element() || n.doc.nodes[n.id.index].local != local {
+    let idx: u64 = n.id.index
+    if !(n.doc.nodes[idx].node_type is .Element) || !doc_node_main_eq(n.doc, idx, local) {
         return false
     }
-    match n.doc.nodes[n.id.index].namespace_idx {
-        .Some(idx) => n.doc.namespaces[idx].uri == ns,
-        .None => ns.is_empty(),
+    let ns_idx: u32 = n.doc.nodes[idx].namespace_idx
+    if ns_idx != NONE_U32 {
+        n.doc.namespaces[ns_idx.to_u64()].uri == ns
+    } else {
+        ns.is_empty()
     }
 }
 
@@ -414,35 +415,51 @@ pub fn Node.attribute_ns(n: Node, ns: str, local: str) -> Option<str> {
 }
 
 pub fn Node.has_attribute(n: Node, name: str) -> bool {
-    n.attribute(name) is .Some(_)
+    let a0: u64 = n.doc.nodes[n.id.index].attr_start.to_u64()
+    let a1: u64 = n.doc.nodes[n.id.index].attr_end.to_u64()
+    for k in a0..a1 {
+        let a: AttrRecord = n.doc.attributes[k]
+        if a.namespace_idx == NONE_U32 && doc_attr_local_eq(n.doc, a, name) {
+            return true
+        }
+    }
+    false
 }
 
 pub fn Node.attributes(n: Node) -> Vec<Attribute> {
-    let res: Vec<Attribute> = []
-    let a0: u64 = n.doc.nodes[n.id.index].attr_start
-    let a1: u64 = n.doc.nodes[n.id.index].attr_end
+    let a0: u64 = n.doc.nodes[n.id.index].attr_start.to_u64()
+    let a1: u64 = n.doc.nodes[n.id.index].attr_end.to_u64()
+    if a0 == a1 {
+        return []
+    }
+    let res: Vec<Attribute> = Vec.with_capacity<Attribute>(a1 - a0)
     for k in a0..a1 {
-        let ns: Option<str> = match n.doc.attributes[k].namespace_idx {
-            .Some(idx) => .Some(n.doc.namespaces[idx].uri.clone()),
-            .None => .None,
+        let a: AttrRecord = n.doc.attributes[k]
+        let ns: Option<str> = if a.namespace_idx != NONE_U32 {
+            .Some(n.doc.namespaces[a.namespace_idx.to_u64()].uri.clone())
+        } else {
+            .None
         }
         res.push(Attribute {
             ns,
-            prefix: n.doc.attributes[k].prefix.clone(),
-            local: n.doc.attributes[k].local.clone(),
-            value: n.doc.attributes[k].value.clone(),
-            span: n.doc.attributes[k].span,
+            prefix: doc_attr_prefix_opt(n.doc, a),
+            local: doc_attr_local_str(n.doc, a),
+            value: doc_attr_val_str(n.doc, a),
+            span: Span.new(a.span_start.to_u64(), a.span_end.to_u64()),
         })
     }
     res
 }
 
 pub fn Node.namespaces(n: Node) -> Vec<Namespace> {
-    let res: Vec<Namespace> = []
-    let n0: u64 = n.doc.nodes[n.id.index].ns_start
-    let n1: u64 = n.doc.nodes[n.id.index].ns_end
+    let n0: u64 = n.doc.nodes[n.id.index].ns_start.to_u64()
+    let n1: u64 = n.doc.nodes[n.id.index].ns_end.to_u64()
+    if n0 == n1 {
+        return []
+    }
+    let res: Vec<Namespace> = Vec.with_capacity<Namespace>(n1 - n0)
     for k in n0..n1 {
-        let idx: u64 = n.doc.ns_bindings[k]
+        let idx: u64 = n.doc.ns_bindings[k].to_u64()
         res.push(Namespace {
             prefix: n.doc.namespaces[idx].prefix.clone(),
             uri: n.doc.namespaces[idx].uri.clone(),
@@ -455,10 +472,10 @@ pub fn Node.lookup_namespace_uri(n: Node, prefix: Option<str>) -> Option<str> {
     if prefix == .Some("xml") {
         return .Some(NS_XML_URI)
     }
-    let n0: u64 = n.doc.nodes[n.id.index].ns_start
-    let n1: u64 = n.doc.nodes[n.id.index].ns_end
+    let n0: u64 = n.doc.nodes[n.id.index].ns_start.to_u64()
+    let n1: u64 = n.doc.nodes[n.id.index].ns_end.to_u64()
     for k in n0..n1 {
-        let idx: u64 = n.doc.ns_bindings[k]
+        let idx: u64 = n.doc.ns_bindings[k].to_u64()
         if n.doc.namespaces[idx].prefix == prefix {
             let uri: str = n.doc.namespaces[idx].uri.clone()
             return if uri.is_empty() { .None } else { .Some(uri) }
@@ -471,10 +488,10 @@ pub fn Node.lookup_prefix(n: Node, uri: str) -> Option<str> {
     if uri == NS_XML_URI {
         return .Some("xml")
     }
-    let n0: u64 = n.doc.nodes[n.id.index].ns_start
-    let n1: u64 = n.doc.nodes[n.id.index].ns_end
+    let n0: u64 = n.doc.nodes[n.id.index].ns_start.to_u64()
+    let n1: u64 = n.doc.nodes[n.id.index].ns_end.to_u64()
     for k in n0..n1 {
-        let idx: u64 = n.doc.ns_bindings[k]
+        let idx: u64 = n.doc.ns_bindings[k].to_u64()
         if n.doc.namespaces[idx].uri == uri {
             return n.doc.namespaces[idx].prefix.clone()
         }
@@ -500,17 +517,24 @@ pub fn Node.descendant_text(n: Node) -> str {
 }
 
 pub fn Node.pi(n: Node) -> Option<ProcessingInstruction> {
-    if !(n.node_type() is .PI) {
+    let idx: u64 = n.id.index
+    if !(n.doc.nodes[idx].node_type is .PI) {
         return .None
     }
+    let val: Option<str> = if (n.doc.nodes[idx].flags & NODE_FLAG_HAS_PI_VAL) != 0u8 {
+        .Some(doc_node_extra_str(n.doc, idx))
+    } else {
+        .None
+    }
     .Some(ProcessingInstruction {
-        target: n.doc.nodes[n.id.index].text.clone(),
-        value: n.doc.nodes[n.id.index].pi_value.clone(),
+        target: doc_node_main_str(n.doc, idx),
+        value: val,
     })
 }
 
 pub fn Node.span(n: Node) -> Span {
-    n.doc.nodes[n.id.index].span
+    let idx: u64 = n.id.index
+    Span.new(n.doc.nodes[idx].span_start.to_u64(), n.doc.nodes[idx].span_end.to_u64())
 }
 
 pub fn Node.text_pos(n: Node) -> TextPos {

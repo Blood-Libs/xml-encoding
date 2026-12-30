@@ -336,3 +336,39 @@ test "Mixed content tail(), valid xml:xml redeclaration, PI strictness, and CRLF
         assert pos.line == 2u64 && pos.col == 11u64
     }
 }
+
+
+test "v0.2.0 compact DOM arena: zero-copy vs owned text/CDATA merges, entities, CR normalization, and invalid U+FFFE/U+FFFF" {
+    // Adjacent plain text (source-backed) + CDATA (merged into owned_text) + entity text
+    let xml: str = "<root a='plain' b='a&amp;b\tc\r\nd'><x>hello<![CDATA[ world]]> &amp; more</x><y>a &lt; b<![CDATA[!]]></y><c><!-- c1\r\nc2 --></c><?pi  v1\r\nv2 ?></root>"
+    let doc: Document = Document.parse(xml)?
+    let root: Node = doc.root_element()
+    assert root.attribute("a") == .Some("plain")
+    assert root.attribute("b") == .Some("a&b c d")
+    let ch: Vec<Node> = root.children()
+    assert ch.len() == 4u64
+    assert ch[0u64].text() == .Some("hello world & more")
+    assert ch[1u64].text() == .Some("a < b!")
+    assert ch[2u64].first_child() is .None == false
+    let comment_node: Node = ch[2u64].first_child() ?? root
+    assert comment_node.is_comment()
+    assert comment_node.text() == .Some(" c1\nc2 ")
+    let pi_opt: Option<ProcessingInstruction> = ch[3u64].pi()
+    assert pi_opt == .Some(ProcessingInstruction { target: "pi", value: .Some("v1\nv2 ") })
+
+    // Invalid U+FFFE and U+FFFF rejected in text, attributes, and comments
+    let bad_fffe: str = "<r>\u{FFFE}</r>"
+    let bad_ffff: str = "<r a='\u{FFFF}'/>"
+    let bad_c_fffe: str = "<r><!--\u{FFFE}--></r>"
+    assert parse_err(bad_fffe) is .Some(.NonXmlChar { scalar: 0xFFFEu32, .. })
+    assert parse_err(bad_ffff) is .Some(.NonXmlChar { scalar: 0xFFFFu32, .. })
+    assert parse_err(bad_c_fffe) is .Some(.NonXmlChar { scalar: 0xFFFEu32, .. })
+
+    // DTD entity expanding into element + attribute (entity-owned spans)
+    let dtd_xml: str = "<!DOCTYPE r [<!ENTITY inner '<k p=\"v\">ok</k>'>]><r>&inner;</r>"
+    let ddoc: Document = Document.parse_with_options(dtd_xml, ParsingOptions.default().with_allow_dtd(true))?
+    let k: Node = ddoc.root_element().first_element_child() ?? ddoc.root_element()
+    assert k.has_tag_name("k")
+    assert k.attribute("p") == .Some("v")
+    assert k.text() == .Some("ok")
+}

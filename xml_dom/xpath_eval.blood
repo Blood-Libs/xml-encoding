@@ -91,7 +91,7 @@ pub fn Node.xpath_with(n: Node, expr: str, ctx: XPathContext) -> XPathValue fail
 pub fn XPathItem.string_value(item: XPathItem, doc: Document) -> str {
     match item {
         .Node { id } => doc.descendant_text_of(id),
-        .Attribute { attr_idx, .. } => doc.attributes[attr_idx].value.clone(),
+        .Attribute { attr_idx, .. } => doc_attr_val_str(doc, doc.attributes[attr_idx]),
     }
 }
 
@@ -315,12 +315,13 @@ priv fn matches_name_test(doc: Document, ctx: XPathContext, item: XPathItem, nod
         },
         .PI { target } => match item {
             .Node { id } => {
-                if !(doc.nodes[id.index].node_type is .PI) {
+                let idx: u64 = id.index
+                if !(doc.nodes[idx].node_type is .PI) {
                     false
                 } else {
                     match target {
                         .None => true,
-                        .Some(t) => doc.nodes[id.index].text == t,
+                        .Some(t) => doc_node_main_eq(doc, idx, t),
                     }
                 }
             },
@@ -336,57 +337,56 @@ priv fn matches_name_test(doc: Document, ctx: XPathContext, item: XPathItem, nod
             }
             match item {
                 .Node { id } => {
-                    if !(doc.nodes[id.index].node_type is .Element) {
-                        false
-                    } else {
-                        match doc.nodes[id.index].namespace_idx {
-                            .Some(idx) => doc.namespaces[idx].uri == want_uri,
-                            .None => false,
-                        }
-                    }
+                    let idx: u64 = id.index
+                    let ns_idx: u32 = doc.nodes[idx].namespace_idx
+                    (doc.nodes[idx].node_type is .Element) && ns_idx != NONE_U32 && doc.namespaces[ns_idx.to_u64()].uri == want_uri
                 },
-                .Attribute { attr_idx, .. } => match doc.attributes[attr_idx].namespace_idx {
-                    .Some(idx) => doc.namespaces[idx].uri == want_uri,
-                    .None => false,
+                .Attribute { attr_idx, .. } => {
+                    let ns_idx: u32 = doc.attributes[attr_idx].namespace_idx
+                    ns_idx != NONE_U32 && doc.namespaces[ns_idx.to_u64()].uri == want_uri
                 },
             }
         },
         .LocalWildcard { local } => match item {
-            .Node { id } => doc.nodes[id.index].node_type is .Element && doc.nodes[id.index].local == local,
-            .Attribute { attr_idx, .. } => doc.attributes[attr_idx].local == local,
+            .Node { id } => {
+                let idx: u64 = id.index
+                (doc.nodes[idx].node_type is .Element) && doc_node_main_eq(doc, idx, local)
+            },
+            .Attribute { attr_idx, .. } => doc_attr_local_eq(doc, doc.attributes[attr_idx], local),
         },
         .Name { prefix, local } => match item {
             .Node { id } => {
-                if !(doc.nodes[id.index].node_type is .Element) || doc.nodes[id.index].local != local {
+                let idx: u64 = id.index
+                if !(doc.nodes[idx].node_type is .Element) || !doc_node_main_eq(doc, idx, local) {
                     return false
                 }
+                let ns_idx: u32 = doc.nodes[idx].namespace_idx
                 match prefix {
                     .Some(pr) => {
                         let .Some(want_uri) = ctx.lookup_prefix(pr) else {
                             fail XPathError.new("unbound namespace prefix '$pr' in XPath", 0u64)
                         }
-                        match doc.nodes[id.index].namespace_idx {
-                            .Some(idx) => doc.namespaces[idx].uri == want_uri,
-                            .None => false,
-                        }
+                        ns_idx != NONE_U32 && doc.namespaces[ns_idx.to_u64()].uri == want_uri
                     },
                     .None => {
                         if ctx.ignore_namespaces {
                             true
                         } else {
                             match ctx.default_ns {
-                                .Some(def_uri) => match doc.nodes[id.index].namespace_idx {
-                                    .Some(idx) => doc.namespaces[idx].uri == def_uri,
-                                    .None => def_uri.is_empty(),
+                                .Some(def_uri) => if ns_idx != NONE_U32 {
+                                    doc.namespaces[ns_idx.to_u64()].uri == def_uri
+                                } else {
+                                    def_uri.is_empty()
                                 },
-                                .None => doc.nodes[id.index].namespace_idx is .None,
+                                .None => ns_idx == NONE_U32,
                             }
                         }
                     },
                 }
             },
             .Attribute { attr_idx, .. } => {
-                if doc.attributes[attr_idx].local != local {
+                let a: AttrRecord = doc.attributes[attr_idx]
+                if !doc_attr_local_eq(doc, a, local) {
                     return false
                 }
                 match prefix {
@@ -394,12 +394,9 @@ priv fn matches_name_test(doc: Document, ctx: XPathContext, item: XPathItem, nod
                         let .Some(want_uri) = ctx.lookup_prefix(pr) else {
                             fail XPathError.new("unbound namespace prefix '$pr' in XPath", 0u64)
                         }
-                        match doc.attributes[attr_idx].namespace_idx {
-                            .Some(idx) => doc.namespaces[idx].uri == want_uri,
-                            .None => false,
-                        }
+                        a.namespace_idx != NONE_U32 && doc.namespaces[a.namespace_idx.to_u64()].uri == want_uri
                     },
-                    .None => doc.attributes[attr_idx].namespace_idx is .None,
+                    .None => a.namespace_idx == NONE_U32,
                 }
             },
         },
@@ -427,10 +424,10 @@ priv fn collect_axis(doc: Document, from: XPathItem, axis: Axis) -> Vec<XPathIte
         .Node { id } => match axis {
             .SelfAxis => res.push(.Node { id }),
             .Child => {
-                let cur: Option<NodeId> = doc.nodes[id.index].first_child
-                while cur is .Some(cid) {
-                    res.push(.Node { id: cid })
-                    cur = doc.nodes[cid.index].next_sibling
+                let cur: u32 = doc.nodes[id.index].first_child
+                while cur != NONE_U32 {
+                    res.push(.Node { id: NodeId.new(cur.to_u64()) })
+                    cur = doc.nodes[cur.to_u64()].next_sibling
                 }
             },
             .Descendant => {
@@ -446,42 +443,44 @@ priv fn collect_axis(doc: Document, from: XPathItem, axis: Axis) -> Vec<XPathIte
                 }
             },
             .Parent => {
-                if doc.nodes[id.index].parent is .Some(pid) {
-                    res.push(.Node { id: pid })
+                let pid: u32 = doc.nodes[id.index].parent
+                if pid != NONE_U32 {
+                    res.push(.Node { id: NodeId.new(pid.to_u64()) })
                 }
             },
             .Ancestor => {
-                let cur: Option<NodeId> = doc.nodes[id.index].parent
-                while cur is .Some(pid) {
-                    res.push(.Node { id: pid })
-                    cur = doc.nodes[pid.index].parent
+                let cur: u32 = doc.nodes[id.index].parent
+                while cur != NONE_U32 {
+                    res.push(.Node { id: NodeId.new(cur.to_u64()) })
+                    cur = doc.nodes[cur.to_u64()].parent
                 }
             },
             .AncestorOrSelf => {
-                let cur: Option<NodeId> = .Some(id)
-                while cur is .Some(pid) {
-                    res.push(.Node { id: pid })
-                    cur = doc.nodes[pid.index].parent
+                let cur: u32 = id.index.to_u32()
+                while cur != NONE_U32 {
+                    res.push(.Node { id: NodeId.new(cur.to_u64()) })
+                    cur = doc.nodes[cur.to_u64()].parent
                 }
             },
             .FollowingSibling => {
-                let cur: Option<NodeId> = doc.nodes[id.index].next_sibling
-                while cur is .Some(sid) {
-                    res.push(.Node { id: sid })
-                    cur = doc.nodes[sid.index].next_sibling
+                let cur: u32 = doc.nodes[id.index].next_sibling
+                while cur != NONE_U32 {
+                    res.push(.Node { id: NodeId.new(cur.to_u64()) })
+                    cur = doc.nodes[cur.to_u64()].next_sibling
                 }
             },
             .PrecedingSibling => {
-                let cur: Option<NodeId> = doc.nodes[id.index].prev_sibling
-                while cur is .Some(sid) {
-                    res.push(.Node { id: sid })
-                    cur = doc.nodes[sid.index].prev_sibling
+                let cur: u32 = doc.nodes[id.index].prev_sibling
+                while cur != NONE_U32 {
+                    res.push(.Node { id: NodeId.new(cur.to_u64()) })
+                    cur = doc.nodes[cur.to_u64()].prev_sibling
                 }
             },
             .Attribute => {
-                if doc.nodes[id.index].node_type is .Element {
-                    let a0: u64 = doc.nodes[id.index].attr_start
-                    let a1: u64 = doc.nodes[id.index].attr_end
+                let idx: u64 = id.index
+                if doc.nodes[idx].node_type is .Element {
+                    let a0: u64 = doc.nodes[idx].attr_start.to_u64()
+                    let a1: u64 = doc.nodes[idx].attr_end.to_u64()
                     for k in a0..a1 {
                         res.push(.Attribute { owner: id, attr_idx: k })
                     }
@@ -748,14 +747,18 @@ priv fn eval_comparison(doc: Document, op: BinOp, lv: XPathValue, rv: XPathValue
 
 priv fn item_name(doc: Document, item: XPathItem) -> str {
     match item {
-        .Node { id } => match doc.nodes[id.index].node_type {
-            .Element => doc.qname_of(id),
-            .PI => doc.nodes[id.index].text.clone(),
-            _ => "",
+        .Node { id } => {
+            let idx: u64 = id.index
+            match doc.nodes[idx].node_type {
+                .Element => doc.qname_of(id),
+                .PI => doc_node_main_str(doc, idx),
+                _ => "",
+            }
         },
         .Attribute { attr_idx, .. } => {
-            let loc: str = doc.attributes[attr_idx].local.clone()
-            match doc.attributes[attr_idx].prefix {
+            let a: AttrRecord = doc.attributes[attr_idx]
+            let loc: str = doc_attr_local_str(doc, a)
+            match doc_attr_prefix_opt(doc, a) {
                 .Some(p) => "$p:$loc",
                 .None => loc,
             }
@@ -765,24 +768,26 @@ priv fn item_name(doc: Document, item: XPathItem) -> str {
 
 priv fn item_local_name(doc: Document, item: XPathItem) -> str {
     match item {
-        .Node { id } => match doc.nodes[id.index].node_type {
-            .Element => doc.nodes[id.index].local.clone(),
-            .PI => doc.nodes[id.index].text.clone(),
-            _ => "",
+        .Node { id } => {
+            let idx: u64 = id.index
+            match doc.nodes[idx].node_type {
+                .Element | .PI => doc_node_main_str(doc, idx),
+                _ => "",
+            }
         },
-        .Attribute { attr_idx, .. } => doc.attributes[attr_idx].local.clone(),
+        .Attribute { attr_idx, .. } => doc_attr_local_str(doc, doc.attributes[attr_idx]),
     }
 }
 
 priv fn item_ns_uri(doc: Document, item: XPathItem) -> str {
     match item {
-        .Node { id } => match doc.nodes[id.index].namespace_idx {
-            .Some(idx) => doc.namespaces[idx].uri.clone(),
-            .None => "",
+        .Node { id } => {
+            let idx: u32 = doc.nodes[id.index].namespace_idx
+            if idx != NONE_U32 { doc.namespaces[idx.to_u64()].uri.clone() } else { "" }
         },
-        .Attribute { attr_idx, .. } => match doc.attributes[attr_idx].namespace_idx {
-            .Some(idx) => doc.namespaces[idx].uri.clone(),
-            .None => "",
+        .Attribute { attr_idx, .. } => {
+            let idx: u32 = doc.attributes[attr_idx].namespace_idx
+            if idx != NONE_U32 { doc.namespaces[idx.to_u64()].uri.clone() } else { "" }
         },
     }
 }

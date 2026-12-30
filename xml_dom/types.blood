@@ -229,39 +229,60 @@ pub fn Error.pos(e: Error) -> TextPos {
     }
 }
 
-/// Compact internal attribute record stored in `Document.attributes`.
+priv const NONE_U32: u32 = 0xFFFF_FFFFu32
+priv const NODE_FLAG_MAIN_OWNED: u8 = 1u8
+priv const NODE_FLAG_HAS_PREFIX: u8 = 2u8
+priv const NODE_FLAG_HAS_PI_VAL: u8 = 4u8
+priv const NODE_FLAG_EXTRA_OWNED: u8 = 8u8
+
+priv const ATTR_FLAG_VAL_OWNED: u32 = 1u32
+priv const ATTR_FLAG_HAS_PREFIX: u32 = 2u32
+priv const ATTR_FLAG_NAME_OWNED: u32 = 4u32
+
+/// Compact internal attribute record stored in `Document.attributes` (40 bytes, Copy).
+@derive(Copy)
 priv struct AttrRecord {
-    priv namespace_idx: Option<u64>,
-    priv prefix: Option<str>,
-    priv local: str,
-    priv value: str,
-    priv span: Span,
+    priv namespace_idx: u32,
+    priv flags: u32,
+    priv prefix_start: u32,
+    priv prefix_end: u32,
+    priv local_start: u32,
+    priv local_end: u32,
+    priv val_start: u32,
+    priv val_end: u32,
+    priv span_start: u32,
+    priv span_end: u32,
 }
 
-/// Compact internal arena node stored in `Document.nodes`.
+/// Compact internal arena node stored in `Document.nodes` (72 bytes, moved/borrowed in place).
 priv struct NodeRecord {
     priv node_type: NodeType,
-    priv parent: Option<NodeId>,
-    priv first_child: Option<NodeId>,
-    priv last_child: Option<NodeId>,
-    priv prev_sibling: Option<NodeId>,
-    priv next_sibling: Option<NodeId>,
-    priv next_subtree: Option<NodeId>,
-    priv namespace_idx: Option<u64>,
-    priv prefix: Option<str>,
-    priv local: str,
-    priv attr_start: u64,
-    priv attr_end: u64,
-    priv ns_start: u64,
-    priv ns_end: u64,
-    priv text: str,
-    priv pi_value: Option<str>,
-    priv span: Span,
+    priv flags: u8,
+    priv parent: u32,
+    priv first_child: u32,
+    priv last_child: u32,
+    priv prev_sibling: u32,
+    priv next_sibling: u32,
+    priv next_subtree: u32,
+    priv namespace_idx: u32,
+    priv attr_start: u32,
+    priv attr_end: u32,
+    priv ns_start: u32,
+    priv ns_end: u32,
+    // Element: local name; Text/Comment: text; PI: target
+    priv main_start: u32,
+    priv main_end: u32,
+    // Element: prefix (if HAS_PREFIX); PI: pi_value (if HAS_PI_VAL)
+    priv extra_start: u32,
+    priv extra_end: u32,
+    priv span_start: u32,
+    priv span_end: u32,
 }
 
 /// Immutable XML 1.0 document backed by compact flat arenas for nodes, attributes, and namespaces.
 pub struct Document {
     priv source: str,
+    priv owned_text: str,
     priv encoding_used: xml_encoding.encoding.Encoding,
     priv xml_version: str,
     priv declared_encoding: Option<str>,
@@ -269,7 +290,7 @@ pub struct Document {
     priv nodes: Vec<NodeRecord>,
     priv attributes: Vec<AttrRecord>,
     priv namespaces: Vec<Namespace>,
-    priv ns_bindings: Vec<u64>,
+    priv ns_bindings: Vec<u32>,
 }
 
 /// Borrowed handle to a node inside a `Document` (zero-copy navigation handle).
@@ -277,4 +298,127 @@ pub struct Document {
 pub struct Node {
     priv doc: view Document,
     pub id: NodeId,
+}
+
+@inline
+priv fn u32_to_opt_node_id(v: u32) -> Option<NodeId> {
+    if v == NONE_U32 { .None } else { .Some(NodeId.new(v.to_u64())) }
+}
+
+@inline
+priv fn doc_node_main_str(doc: Document, idx: u64) -> str {
+    let s: u64 = doc.nodes[idx].main_start.to_u64()
+    let e: u64 = doc.nodes[idx].main_end.to_u64()
+    if s == e {
+        return ""
+    }
+    if (doc.nodes[idx].flags & NODE_FLAG_MAIN_OWNED) != 0u8 {
+        doc.owned_text[s..e].clone()
+    } else {
+        doc.source[s..e].clone()
+    }
+}
+
+@inline
+priv fn doc_node_main_eq(doc: Document, idx: u64, target: str) -> bool {
+    let s: u64 = doc.nodes[idx].main_start.to_u64()
+    let e: u64 = doc.nodes[idx].main_end.to_u64()
+    let tb: [u8] = target
+    if e - s != tb.len {
+        return false
+    }
+    let bs: [u8] = if (doc.nodes[idx].flags & NODE_FLAG_MAIN_OWNED) != 0u8 { doc.owned_text } else { doc.source }
+    std.bytes.eq(bs[s..e], tb)
+}
+
+@inline
+priv fn doc_node_extra_str(doc: Document, idx: u64) -> str {
+    let s: u64 = doc.nodes[idx].extra_start.to_u64()
+    let e: u64 = doc.nodes[idx].extra_end.to_u64()
+    if s == e {
+        return ""
+    }
+    if (doc.nodes[idx].flags & NODE_FLAG_EXTRA_OWNED) != 0u8 {
+        doc.owned_text[s..e].clone()
+    } else {
+        doc.source[s..e].clone()
+    }
+}
+
+@inline
+priv fn doc_push_node_main(doc: Document, idx: u64, mut out: str) {
+    let s: u64 = doc.nodes[idx].main_start.to_u64()
+    let e: u64 = doc.nodes[idx].main_end.to_u64()
+    if s < e {
+        if (doc.nodes[idx].flags & NODE_FLAG_MAIN_OWNED) != 0u8 {
+            out.push(doc.owned_text[s..e])
+        } else {
+            out.push(doc.source[s..e])
+        }
+    }
+}
+
+@inline
+priv fn doc_attr_local_str(doc: Document, a: AttrRecord) -> str {
+    let s: u64 = a.local_start.to_u64()
+    let e: u64 = a.local_end.to_u64()
+    if s == e {
+        return ""
+    }
+    if (a.flags & ATTR_FLAG_NAME_OWNED) != 0u32 {
+        doc.owned_text[s..e].clone()
+    } else {
+        doc.source[s..e].clone()
+    }
+}
+
+@inline
+priv fn doc_attr_local_eq(doc: Document, a: AttrRecord, target: str) -> bool {
+    let s: u64 = a.local_start.to_u64()
+    let e: u64 = a.local_end.to_u64()
+    let tb: [u8] = target
+    if e - s != tb.len {
+        return false
+    }
+    let bs: [u8] = if (a.flags & ATTR_FLAG_NAME_OWNED) != 0u32 { doc.owned_text } else { doc.source }
+    std.bytes.eq(bs[s..e], tb)
+}
+
+@inline
+priv fn doc_attr_local_eq_bytes(doc: Document, a: AttrRecord, tb: [u8]) -> bool {
+    let s: u64 = a.local_start.to_u64()
+    let e: u64 = a.local_end.to_u64()
+    if e - s != tb.len {
+        return false
+    }
+    let bs: [u8] = if (a.flags & ATTR_FLAG_NAME_OWNED) != 0u32 { doc.owned_text } else { doc.source }
+    std.bytes.eq(bs[s..e], tb)
+}
+
+@inline
+priv fn doc_attr_prefix_opt(doc: Document, a: AttrRecord) -> Option<str> {
+    if (a.flags & ATTR_FLAG_HAS_PREFIX) == 0u32 {
+        return .None
+    }
+    let s: u64 = a.prefix_start.to_u64()
+    let e: u64 = a.prefix_end.to_u64()
+    if (a.flags & ATTR_FLAG_NAME_OWNED) != 0u32 {
+        .Some(doc.owned_text[s..e].clone())
+    } else {
+        .Some(doc.source[s..e].clone())
+    }
+}
+
+@inline
+priv fn doc_attr_val_str(doc: Document, a: AttrRecord) -> str {
+    let s: u64 = a.val_start.to_u64()
+    let e: u64 = a.val_end.to_u64()
+    if s == e {
+        return ""
+    }
+    if (a.flags & ATTR_FLAG_VAL_OWNED) != 0u32 {
+        doc.owned_text[s..e].clone()
+    } else {
+        doc.source[s..e].clone()
+    }
 }

@@ -6,18 +6,28 @@ priv struct EntityDecl {
     priv value: str,
 }
 
+@derive(Copy)
 priv struct PendingAttr {
-    priv prefix: str,
-    priv local: str,
-    priv value: str,
-    priv span: Span,
+    priv flags: u32,
+    priv prefix_start: u32,
+    priv prefix_end: u32,
+    priv local_start: u32,
+    priv local_end: u32,
+    priv val_start: u32,
+    priv val_end: u32,
+    priv span_start: u32,
+    priv span_end: u32,
 }
 
+@derive(Copy)
 priv struct OpenElement {
-    priv id: NodeId,
-    priv prefix: str,
-    priv local: str,
-    priv open_pos: u64,
+    priv id: u32,
+    priv flags: u8,
+    priv prefix_start: u32,
+    priv prefix_end: u32,
+    priv local_start: u32,
+    priv local_end: u32,
+    priv open_pos: u32,
 }
 
 priv struct ParserState {
@@ -25,8 +35,9 @@ priv struct ParserState {
     priv doc: Document,
     priv entities: Vec<EntityDecl>,
     priv open_stack: Vec<OpenElement>,
-    priv awaiting_subtree: Vec<NodeId>,
-    priv parent_id: NodeId,
+    priv awaiting_subtree: Vec<u32>,
+    priv pending_attrs: Vec<PendingAttr>,
+    priv parent_id: u32,
     priv seen_root_element: bool,
     priv seen_dtd: bool,
     priv last_was_text: bool,
@@ -36,46 +47,59 @@ priv struct ParserState {
     priv active_entities: Vec<str>,
 }
 
-priv fn new_parser_state(src: str, enc: xml_encoding.encoding.Encoding, opts: ParsingOptions) -> ParserState {
+priv fn new_parser_state(move source: str, enc: xml_encoding.encoding.Encoding, opts: ParsingOptions) -> ParserState {
+    let src_len: u64 = source.len()
+    let raw_est_nodes: u64 = if src_len > 128u64 { src_len / 28u64 + 8u64 } else { 8u64 }
+    let est_nodes: u64 = if raw_est_nodes > opts.nodes_limit { opts.nodes_limit } else { raw_est_nodes }
+    let raw_est_attrs: u64 = if src_len > 128u64 { src_len / 48u64 + 8u64 } else { 8u64 }
+    let est_attrs: u64 = if raw_est_attrs > opts.max_total_attributes { opts.max_total_attributes } else { raw_est_attrs }
+    let owned_cap: u64 = if src_len > 256u64 { src_len / 8u64 } else { 0u64 }
+
     let root_rec: NodeRecord = NodeRecord {
         node_type: .Root,
-        parent: .None,
-        first_child: .None,
-        last_child: .None,
-        prev_sibling: .None,
-        next_sibling: .None,
-        next_subtree: .None,
-        namespace_idx: .None,
-        prefix: .None,
-        local: "",
-        attr_start: 0u64,
-        attr_end: 0u64,
-        ns_start: 0u64,
-        ns_end: 0u64,
-        text: "",
-        pi_value: .None,
-        span: Span.new(0u64, src.len()),
+        flags: 0u8,
+        parent: NONE_U32,
+        first_child: NONE_U32,
+        last_child: NONE_U32,
+        prev_sibling: NONE_U32,
+        next_sibling: NONE_U32,
+        next_subtree: NONE_U32,
+        namespace_idx: NONE_U32,
+        attr_start: 0u32,
+        attr_end: 0u32,
+        ns_start: 0u32,
+        ns_end: 0u32,
+        main_start: 0u32,
+        main_end: 0u32,
+        extra_start: 0u32,
+        extra_end: 0u32,
+        span_start: 0u32,
+        span_end: src_len.to_u32(),
     }
-    let nodes: Vec<NodeRecord> = [root_rec]
-    let namespaces: Vec<Namespace> = [Namespace { prefix: .Some("xml"), uri: NS_XML_URI }]
+    let nodes: Vec<NodeRecord> = Vec.with_capacity<NodeRecord>(est_nodes)
+    nodes.push(move root_rec)
+    let namespaces: Vec<Namespace> = Vec.with_capacity<Namespace>(8u64)
+    namespaces.push(Namespace { prefix: .Some("xml"), uri: NS_XML_URI })
     let doc: Document = Document {
-        source: src.clone(),
+        source,
+        owned_text: std.text.with_capacity(owned_cap),
         encoding_used: enc,
         xml_version: "1.0",
         declared_encoding: .None,
         standalone: .None,
         nodes,
-        attributes: [],
+        attributes: Vec.with_capacity<AttrRecord>(est_attrs),
         namespaces,
-        ns_bindings: [],
+        ns_bindings: Vec.with_capacity<u32>(16u64),
     }
     ParserState {
         opts: opts.clone(),
         doc,
         entities: [],
-        open_stack: [],
-        awaiting_subtree: [],
-        parent_id: NodeId.root(),
+        open_stack: Vec.with_capacity<OpenElement>(16u64),
+        awaiting_subtree: Vec.with_capacity<u32>(16u64),
+        pending_attrs: Vec.with_capacity<PendingAttr>(8u64),
+        parent_id: 0u32,
         seen_root_element: false,
         seen_dtd: false,
         last_was_text: false,
@@ -86,74 +110,133 @@ priv fn new_parser_state(src: str, enc: xml_encoding.encoding.Encoding, opts: Pa
     }
 }
 
-priv fn append_node(mut st: ParserState, move rec: NodeRecord, is_element: bool, err_pos: u64) -> NodeId fails { Error } {
+@inline
+priv fn intern_owned_slice(mut doc: Document, src: str, start: u64, end: u64) -> (u32, u32) {
+    let o0: u32 = doc.owned_text.len().to_u32()
+    if start < end {
+        doc.owned_text.push(src[start..end])
+    }
+    let o1: u32 = doc.owned_text.len().to_u32()
+    (o0, o1)
+}
+
+@inline
+priv fn intern_owned_str(mut doc: Document, s: str) -> (u32, u32) {
+    let o0: u32 = doc.owned_text.len().to_u32()
+    if !s.is_empty() {
+        doc.owned_text.push(s)
+    }
+    let o1: u32 = doc.owned_text.len().to_u32()
+    (o0, o1)
+}
+
+priv fn append_node(mut st: ParserState, move rec: NodeRecord, is_element: bool, err_pos: u64) -> u32 fails { Error } {
     if st.doc.nodes.len() >= st.opts.nodes_limit {
         fail .NodesLimitReached { pos: compute_text_pos(st.doc.source, err_pos) }
     }
-    let new_id: NodeId = NodeId.new(st.doc.nodes.len())
-    let parent_idx: u64 = st.parent_id.index
-    let prev_last: Option<NodeId> = st.doc.nodes[parent_idx].last_child
+    let new_idx: u32 = st.doc.nodes.len().to_u32()
+    let parent_idx: u64 = st.parent_id.to_u64()
+    let prev_last: u32 = st.doc.nodes[parent_idx].last_child
     let placed: NodeRecord = NodeRecord {
-        parent: .Some(st.parent_id),
+        parent: st.parent_id,
         prev_sibling: prev_last,
         ..rec
     }
     st.doc.nodes.push(move placed)
-    match prev_last {
-        .Some(prev_id) => {
-            st.doc.nodes[prev_id.index].next_sibling = .Some(new_id)
-        },
-        .None => {
-            st.doc.nodes[parent_idx].first_child = .Some(new_id)
-        },
+    if prev_last != NONE_U32 {
+        st.doc.nodes[prev_last.to_u64()].next_sibling = new_idx
+    } else {
+        st.doc.nodes[parent_idx].first_child = new_idx
     }
-    st.doc.nodes[parent_idx].last_child = .Some(new_id)
-    for k in 0u64..st.awaiting_subtree.len() {
-        let aid: NodeId = st.awaiting_subtree[k]
-        st.doc.nodes[aid.index].next_subtree = .Some(new_id)
+    st.doc.nodes[parent_idx].last_child = new_idx
+    let aw_len: u64 = st.awaiting_subtree.len()
+    for k in 0u64..aw_len {
+        let aid: u32 = st.awaiting_subtree[k]
+        st.doc.nodes[aid.to_u64()].next_subtree = new_idx
     }
     st.awaiting_subtree.clear()
     if !is_element {
-        st.awaiting_subtree.push(new_id)
+        st.awaiting_subtree.push(new_idx)
     }
-    new_id
+    new_idx
 }
 
-priv fn append_text_node(mut st: ParserState, text: str, span: Span) fails { Error } {
-    if text.is_empty() {
+/// Appends text from `src[s..e]` (zero-copy when `!in_entity` and not merging into prior text node).
+priv fn append_text_span(
+    mut st: ParserState,
+    src: str,
+    s: u64,
+    e: u64,
+    in_entity: bool,
+    span_start: u64,
+    span_end: u64,
+) fails { Error } {
+    if s >= e {
         return ()
     }
     if st.last_was_text {
-        let parent_idx: u64 = st.parent_id.index
-        if st.doc.nodes[parent_idx].last_child is .Some(last_id) {
-            if st.doc.nodes[last_id.index].node_type is .Text {
-                st.doc.nodes[last_id.index].text.push(text)
-                st.doc.nodes[last_id.index].span = Span.new(st.doc.nodes[last_id.index].span.start, span.end)
+        let parent_idx: u64 = st.parent_id.to_u64()
+        let last_id: u32 = st.doc.nodes[parent_idx].last_child
+        if last_id != NONE_U32 {
+            let lidx: u64 = last_id.to_u64()
+            if st.doc.nodes[lidx].node_type is .Text {
+                let lflags: u8 = st.doc.nodes[lidx].flags
+                let le: u64 = st.doc.nodes[lidx].main_end.to_u64()
+                if (lflags & NODE_FLAG_MAIN_OWNED) != 0u8 && le == st.doc.owned_text.len() {
+                    st.doc.owned_text.push(src[s..e])
+                    st.doc.nodes[lidx].main_end = st.doc.owned_text.len().to_u32()
+                } else {
+                    let prev_txt: str = doc_node_main_str(st.doc, lidx)
+                    let o0: u32 = st.doc.owned_text.len().to_u32()
+                    st.doc.owned_text.push(prev_txt)
+                    st.doc.owned_text.push(src[s..e])
+                    let o1: u32 = st.doc.owned_text.len().to_u32()
+                    st.doc.nodes[lidx].flags = lflags | NODE_FLAG_MAIN_OWNED
+                    st.doc.nodes[lidx].main_start = o0
+                    st.doc.nodes[lidx].main_end = o1
+                }
+                st.doc.nodes[lidx].span_end = span_end.to_u32()
                 return ()
             }
         }
     }
+    let flags: u8 = if in_entity { NODE_FLAG_MAIN_OWNED } else { 0u8 }
+    let (m0, m1): (u32, u32) = if in_entity {
+        intern_owned_slice(mut st.doc, src, s, e)
+    } else {
+        (s.to_u32(), e.to_u32())
+    }
     let rec: NodeRecord = NodeRecord {
         node_type: .Text,
-        parent: .None,
-        first_child: .None,
-        last_child: .None,
-        prev_sibling: .None,
-        next_sibling: .None,
-        next_subtree: .None,
-        namespace_idx: .None,
-        prefix: .None,
-        local: "",
-        attr_start: 0u64,
-        attr_end: 0u64,
-        ns_start: 0u64,
-        ns_end: 0u64,
-        text: text.clone(),
-        pi_value: .None,
-        span,
+        flags,
+        parent: NONE_U32,
+        first_child: NONE_U32,
+        last_child: NONE_U32,
+        prev_sibling: NONE_U32,
+        next_sibling: NONE_U32,
+        next_subtree: NONE_U32,
+        namespace_idx: NONE_U32,
+        attr_start: 0u32,
+        attr_end: 0u32,
+        ns_start: 0u32,
+        ns_end: 0u32,
+        main_start: m0,
+        main_end: m1,
+        extra_start: 0u32,
+        extra_end: 0u32,
+        span_start: span_start.to_u32(),
+        span_end: span_end.to_u32(),
     }
-    let _ = append_node(mut st, move rec, false, span.start)?
+    let _ = append_node(mut st, move rec, false, span_start)?
     st.last_was_text = true
+}
+
+/// Appends already-materialized text string `text` (used for decoded entities / normalized CR).
+priv fn append_text_str(mut st: ParserState, text: str, span_start: u64, span_end: u64) fails { Error } {
+    if text.is_empty() {
+        return ()
+    }
+    append_text_span(mut st, text, 0u64, text.len(), true, span_start, span_end)?
 }
 
 priv fn find_entity(st: ParserState, name: str) -> Option<str> {
@@ -165,33 +248,39 @@ priv fn find_entity(st: ParserState, name: str) -> Option<str> {
     .None
 }
 
-priv fn skip_ws(src: str, pos: u64, end: u64) -> u64 {
+@inline
+priv fn skip_ws_bytes(bs: [u8], pos: u64, end: u64) -> u64 {
     let i: u64 = pos
-    while i < end && is_xml_space_byte(src.byte(i)) {
+    while i < end && is_xml_space_byte(bs[i]) {
         i += 1u64
     }
     i
 }
 
-/// Parses an XML 1.0 `Name` starting at `pos`. Fails `InvalidName` if empty or invalid start char.
-priv fn read_xml_name(src: str, pos: u64, end: u64, err_src: str, err_base: u64) -> (str, u64) fails { Error } {
+/// Parses an XML 1.0 `Name` starting at `pos` on `[u8]` slice without allocating `str`.
+priv fn read_xml_name_span(src: str, bs: [u8], pos: u64, end: u64, err_src: str, err_base: u64) -> u64 fails { Error } {
     if pos >= end {
         fail .InvalidName { pos: compute_text_pos(err_src, err_base + pos) }
     }
-    let d0: std.text.Decoded = std.text.decode_char(src, pos)
-    let cp0: u32 = d0.c
-    if !is_xml_name_start_char(cp0, true) {
+    let b0: u8 = bs[pos]
+    let c0: u8 = XML_NAME_CLASS[b0.to_u64()]
+    let i: u64 = if c0 == 1u8 || c0 == 3u8 {
+        pos + 1u64
+    } else if c0 == 4u8 {
+        let d0: std.text.Decoded = std.text.decode_char(src, pos)
+        if !is_xml_name_start_char(d0.c, true) {
+            fail .InvalidName { pos: compute_text_pos(err_src, err_base + pos) }
+        }
+        pos + d0.len
+    } else {
         fail .InvalidName { pos: compute_text_pos(err_src, err_base + pos) }
     }
-    let i: u64 = pos + d0.len
     while i < end {
-        let b: u8 = src.byte(i)
-        if b < 128u8 {
-            if is_xml_name_char(b.to_u32(), true) {
-                i += 1u64
-            } else {
-                break
-            }
+        let cls: u8 = XML_NAME_CLASS[bs[i].to_u64()]
+        if cls == 1u8 || cls == 2u8 || cls == 3u8 {
+            i += 1u64
+        } else if cls == 0u8 {
+            break
         } else {
             let d: std.text.Decoded = std.text.decode_char(src, i)
             if is_xml_name_char(d.c, true) {
@@ -201,71 +290,118 @@ priv fn read_xml_name(src: str, pos: u64, end: u64, err_src: str, err_base: u64)
             }
         }
     }
-    (src[pos..i].clone(), i)
+    i
 }
 
-/// Parses a qualified name (`prefix:local` or `local`) per Namespaces in XML 1.0 (`QName`).
-priv fn read_qname(src: str, pos: u64, end: u64, err_src: str, err_base: u64) -> (str, str, u64) fails { Error } {
-    let (full, next_pos) = read_xml_name(src, pos, end, err_src, err_base)?
-    let colon_idx: Option<u64> = .None
-    for i in 0u64..full.len() {
-        if full.byte(i) == 58u8 {
-            if colon_idx is .Some(_) {
-                // Multiple colons forbidden in QName
-                fail .InvalidName { pos: compute_text_pos(err_src, err_base + pos + i) }
-            }
-            colon_idx = .Some(i)
-        }
+/// Parses a qualified name (`prefix:local` or `local`) in one zero-allocation pass over `bs`.
+/// Returns `(prefix_start, prefix_end, local_start, local_end, next_pos)`.
+priv fn read_qname_spans(
+    src: str,
+    bs: [u8],
+    pos: u64,
+    end: u64,
+    err_src: str,
+    err_base: u64,
+) -> (u64, u64, u64, u64, u64) fails { Error } {
+    if pos >= end {
+        fail .InvalidName { pos: compute_text_pos(err_src, err_base + pos) }
     }
-    match colon_idx {
-        .None => ("", full, next_pos),
-        .Some(ci) => {
-            if ci == 0u64 || ci + 1u64 >= full.len() {
+    let b0: u8 = bs[pos]
+    let c0: u8 = XML_NAME_CLASS[b0.to_u64()]
+    let i: u64 = if c0 == 1u8 {
+        pos + 1u64
+    } else if c0 == 4u8 {
+        let d0: std.text.Decoded = std.text.decode_char(src, pos)
+        if !is_xml_name_start_char(d0.c, false) {
+            fail .InvalidName { pos: compute_text_pos(err_src, err_base + pos) }
+        }
+        pos + d0.len
+    } else {
+        // Also catches leading ':' (c0 == 3)
+        fail .InvalidName { pos: compute_text_pos(err_src, err_base + pos) }
+    }
+    let colon_pos: u64 = end
+    while i < end {
+        let cls: u8 = XML_NAME_CLASS[bs[i].to_u64()]
+        if cls == 1u8 || cls == 2u8 {
+            i += 1u64
+        } else if cls == 0u8 {
+            break
+        } else if cls == 3u8 {
+            if colon_pos != end {
+                fail .InvalidName { pos: compute_text_pos(err_src, err_base + i) }
+            }
+            colon_pos = i
+            i += 1u64
+            // Local part after ':' must start with NCNameStartChar
+            if i >= end {
                 fail .InvalidName { pos: compute_text_pos(err_src, err_base + pos) }
             }
-            // Also verify local part starts with NCNameStartChar
-            let ld: std.text.Decoded = std.text.decode_char(full, ci + 1u64)
-            if !is_xml_name_start_char(ld.c, false) {
-                fail .InvalidName { pos: compute_text_pos(err_src, err_base + pos + ci + 1u64) }
+            let lc: u8 = XML_NAME_CLASS[bs[i].to_u64()]
+            if lc == 1u8 {
+                i += 1u64
+            } else if lc == 4u8 {
+                let ld: std.text.Decoded = std.text.decode_char(src, i)
+                if !is_xml_name_start_char(ld.c, false) {
+                    fail .InvalidName { pos: compute_text_pos(err_src, err_base + i) }
+                }
+                i += ld.len
+            } else {
+                fail .InvalidName { pos: compute_text_pos(err_src, err_base + i) }
             }
-            (full[0u64..ci].clone(), full[ci + 1u64..full.len()].clone(), next_pos)
-        },
+        } else {
+            let d: std.text.Decoded = std.text.decode_char(src, i)
+            if is_xml_name_char(d.c, false) {
+                i += d.len
+            } else {
+                break
+            }
+        }
+    }
+    if colon_pos == end {
+        (pos, pos, pos, i, i)
+    } else {
+        (pos, colon_pos, colon_pos + 1u64, i, i)
     }
 }
 
 /// Parses a character reference (`&#...;` or `&#x...;`) or named entity `&name;`.
-/// `pos` points to `&`. Returns `(char_opt, entity_name_opt, next_pos)`.
-priv fn parse_reference(src: str, pos: u64, end: u64, err_src: str, err_base: u64) -> (Option<u32>, Option<str>, u64) fails { Error } {
+/// `pos` points to `&`. Zero allocations for built-in XML entities and numeric char refs.
+priv fn parse_reference(
+    src: str,
+    bs: [u8],
+    pos: u64,
+    end: u64,
+    err_src: str,
+    err_base: u64,
+) -> (Option<u32>, Option<str>, u64) fails { Error } {
     let start: u64 = pos
     let i: u64 = pos + 1u64
     if i >= end {
         fail .MalformedEntityReference { pos: compute_text_pos(err_src, err_base + start) }
     }
-    if src.byte(i) == 35u8 { // '#'
+    if bs[i] == 35u8 { // '#'
         i += 1u64
         if i >= end {
             fail .MalformedEntityReference { pos: compute_text_pos(err_src, err_base + start) }
         }
         let is_hex: bool = false
-        if src.byte(i) == 120u8 { // 'x' (strict XML 1.0: lowercase 'x' only)
+        if bs[i] == 120u8 { // 'x' (strict XML 1.0: lowercase 'x' only)
             is_hex = true
             i += 1u64
         }
         let digits_start: u64 = i
         let val: u32 = 0u32
         let overflow: bool = false
-        while i < end && src.byte(i) != 59u8 { // ';'
-            let b: u8 = src.byte(i)
-            let digit_opt: Option<u32> = if b >= 48u8 && b <= 57u8 {
-                .Some((b - 48u8).to_u32())
+        while i < end && bs[i] != 59u8 { // ';'
+            let b: u8 = bs[i]
+            let d: u32 = if b >= 48u8 && b <= 57u8 {
+                (b - 48u8).to_u32()
             } else if is_hex && b >= 65u8 && b <= 70u8 {
-                .Some((b - 55u8).to_u32())
+                (b - 55u8).to_u32()
             } else if is_hex && b >= 97u8 && b <= 102u8 {
-                .Some((b - 87u8).to_u32())
+                (b - 87u8).to_u32()
             } else {
-                .None
-            }
-            let .Some(d) = digit_opt else {
                 fail .MalformedEntityReference { pos: compute_text_pos(err_src, err_base + start) }
             }
             if !overflow {
@@ -278,7 +414,7 @@ priv fn parse_reference(src: str, pos: u64, end: u64, err_src: str, err_base: u6
             }
             i += 1u64
         }
-        if i >= end || src.byte(i) != 59u8 || i == digits_start {
+        if i >= end || bs[i] != 59u8 || i == digits_start {
             fail .MalformedEntityReference { pos: compute_text_pos(err_src, err_base + start) }
         }
         if overflow || !is_xml_char(val) {
@@ -286,25 +422,34 @@ priv fn parse_reference(src: str, pos: u64, end: u64, err_src: str, err_base: u6
         }
         return (.Some(val), .None, i + 1u64)
     }
-    // Named reference
-    let (name, after_name) = read_xml_name(src, i, end, err_src, err_base) catch {
+    // Named reference (zero-alloc match for the 5 built-in XML 1.0 entities)
+    let after_name: u64 = read_xml_name_span(src, bs, i, end, err_src, err_base) catch {
         _ => fail .MalformedEntityReference { pos: compute_text_pos(err_src, err_base + start) },
     }
-    if after_name >= end || src.byte(after_name) != 59u8 {
+    if after_name >= end || bs[after_name] != 59u8 {
         fail .MalformedEntityReference { pos: compute_text_pos(err_src, err_base + start) }
     }
-    let builtin: Option<u32> = match name {
-        "amp" => .Some(38u32),
-        "lt" => .Some(60u32),
-        "gt" => .Some(62u32),
-        "quot" => .Some(34u32),
-        "apos" => .Some(39u32),
-        _ => .None,
+    let nlen: u64 = after_name - i
+    if nlen == 2u64 {
+        if bs[i] == 108u8 && bs[i + 1u64] == 116u8 { // "lt"
+            return (.Some(60u32), .None, after_name + 1u64)
+        }
+        if bs[i] == 103u8 && bs[i + 1u64] == 116u8 { // "gt"
+            return (.Some(62u32), .None, after_name + 1u64)
+        }
+    } else if nlen == 3u64 {
+        if bs[i] == 97u8 && bs[i + 1u64] == 109u8 && bs[i + 2u64] == 112u8 { // "amp"
+            return (.Some(38u32), .None, after_name + 1u64)
+        }
+    } else if nlen == 4u64 {
+        if bs[i] == 113u8 && bs[i + 1u64] == 117u8 && bs[i + 2u64] == 111u8 && bs[i + 3u64] == 116u8 { // "quot"
+            return (.Some(34u32), .None, after_name + 1u64)
+        }
+        if bs[i] == 97u8 && bs[i + 1u64] == 112u8 && bs[i + 2u64] == 111u8 && bs[i + 3u64] == 115u8 { // "apos"
+            return (.Some(39u32), .None, after_name + 1u64)
+        }
     }
-    match builtin {
-        .Some(cp) => (.Some(cp), .None, after_name + 1u64),
-        .None => (.None, .Some(name), after_name + 1u64),
-    }
+    (.None, .Some(src[i..after_name].clone()), after_name + 1u64)
 }
 
 priv fn push_entity_guard(mut st: ParserState, name: str, err_pos: u64) fails { Error } {
@@ -339,25 +484,35 @@ priv fn pop_entity_guard(mut st: ParserState) {
 }
 
 /// Normalizes an attribute value per XML 1.0 §3.3.3, expanding character and entity references.
-priv fn normalize_attr_value(mut st: ParserState, raw: str, err_base: u64) -> str fails { Error } {
-    let out: str = std.text.with_capacity(raw.len())
-    normalize_attr_into(mut st, raw, err_base, mut out)?
-    out
-}
-
-priv fn normalize_attr_into(mut st: ParserState, raw: str, err_base: u64, mut out: str) fails { Error } {
-    let i: u64 = 0u64
-    let n: u64 = raw.len()
-    while i < n {
-        let b: u8 = raw.byte(i)
+priv fn normalize_attr_into(mut st: ParserState, raw: str, start: u64, end: u64, err_base: u64, mut out: str) fails { Error } {
+    let bs: [u8] = raw
+    let i: u64 = start
+    while i < end {
+        let run_start: u64 = i
+        while i < end {
+            let b: u8 = bs[i]
+            let cls: u8 = XML_ATTR_STOP[b.to_u64()]
+            if cls == 0u8 || cls == 1u8 || cls == 2u8 {
+                i += 1u64
+            } else {
+                break
+            }
+        }
+        if i > run_start {
+            out.push(raw[run_start..i])
+        }
+        if i >= end {
+            break
+        }
+        let b: u8 = bs[i]
         if b == 60u8 { // '<' forbidden in attribute values
-            fail .InvalidAttributeValue { pos: compute_text_pos(st.doc.source, err_base + i) }
+            fail .InvalidAttributeValue { pos: compute_text_pos(st.doc.source, err_base + (i - start)) }
         } else if b == 38u8 { // '&'
-            let (ch_opt, ent_opt, next_i) = parse_reference(raw, i, n, st.doc.source, err_base)?
+            let (ch_opt, ent_opt, next_i) = parse_reference(raw, bs, i, end, st.doc.source, err_base)?
             match ch_opt {
                 .Some(cp) => {
                     if st.entity_depth > 0u64 && cp == 60u32 {
-                        fail .InvalidAttributeValue { pos: compute_text_pos(st.doc.source, err_base + i) }
+                        fail .InvalidAttributeValue { pos: compute_text_pos(st.doc.source, err_base + (i - start)) }
                     }
                     if st.entity_depth > 0u64 && (cp == 9u32 || cp == 10u32 || cp == 13u32) {
                         out.push_byte(32u8)
@@ -367,24 +522,24 @@ priv fn normalize_attr_into(mut st: ParserState, raw: str, err_base: u64, mut ou
                 },
                 .None => {
                     let .Some(ent_name) = ent_opt else {
-                        fail .MalformedEntityReference { pos: compute_text_pos(st.doc.source, err_base + i) }
+                        fail .MalformedEntityReference { pos: compute_text_pos(st.doc.source, err_base + (i - start)) }
                     }
                     let .Some(ent_val) = find_entity(st, ent_name) else {
-                        fail .UnknownEntityReference { name: ent_name, pos: compute_text_pos(st.doc.source, err_base + i) }
+                        fail .UnknownEntityReference { name: ent_name, pos: compute_text_pos(st.doc.source, err_base + (i - start)) }
                     }
                     if st.entity_output_bytes + ent_val.len() > st.opts.max_entity_output_bytes {
-                        fail .EntityExpansionLimitReached { pos: compute_text_pos(st.doc.source, err_base + i) }
+                        fail .EntityExpansionLimitReached { pos: compute_text_pos(st.doc.source, err_base + (i - start)) }
                     }
                     st.entity_output_bytes += ent_val.len()
-                    push_entity_guard(mut st, ent_name, err_base + i)?
+                    push_entity_guard(mut st, ent_name, err_base + (i - start))?
                     defer pop_entity_guard(mut st)
-                    normalize_attr_into(mut st, ent_val, err_base + i, mut out)?
+                    normalize_attr_into(mut st, ent_val, 0u64, ent_val.len(), err_base + (i - start), mut out)?
                 },
             }
             i = next_i
         } else if b == 0x0Du8 {
             out.push_byte(32u8)
-            if i + 1u64 < n && raw.byte(i + 1u64) == 0x0Au8 {
+            if i + 1u64 < end && bs[i + 1u64] == 0x0Au8 {
                 i += 2u64
             } else {
                 i += 1u64
@@ -392,237 +547,345 @@ priv fn normalize_attr_into(mut st: ParserState, raw: str, err_base: u64, mut ou
         } else if b == 0x0Au8 || b == 0x09u8 {
             out.push_byte(32u8)
             i += 1u64
-        } else if b < 128u8 {
-            if b < 0x20u8 {
-                fail .NonXmlChar { scalar: b.to_u32(), pos: compute_text_pos(st.doc.source, err_base + i) }
+        } else if b == 0xEFu8 {
+            if i + 2u64 < end && bs[i + 1u64] == 0xBFu8 && (bs[i + 2u64] == 0xBEu8 || bs[i + 2u64] == 0xBFu8) {
+                let cp: u32 = if bs[i + 2u64] == 0xBEu8 { 0xFFFEu32 } else { 0xFFFFu32 }
+                fail .NonXmlChar { scalar: cp, pos: compute_text_pos(st.doc.source, err_base + (i - start)) }
             }
-            out.push_byte(b)
-            i += 1u64
-        } else {
             let d: std.text.Decoded = std.text.decode_char(raw, i)
-            if !is_xml_char(d.c) {
-                fail .NonXmlChar { scalar: d.c, pos: compute_text_pos(st.doc.source, err_base + i) }
-            }
             out.push(raw[i..i + d.len])
             i += d.len
+        } else {
+            fail .NonXmlChar { scalar: b.to_u32(), pos: compute_text_pos(st.doc.source, err_base + (i - start)) }
         }
     }
 }
 
-/// Parses a quoted string (`"..."` or `'...'`), returning `(inner_str, raw_start, raw_end, next_pos)`.
-priv fn read_quoted(src: str, pos: u64, end: u64, err_src: str, err_base: u64) -> (str, u64, u64, u64) fails { Error } {
+/// Single-pass attribute value scanner: zero-copy slice when no `&`/`\r`/`\n`/`\t` present.
+/// Returns `(val_start, val_end, is_owned, after_quote)`.
+priv fn read_attr_value_fast(
+    mut st: ParserState,
+    src: str,
+    bs: [u8],
+    pos: u64,
+    end: u64,
+    err_base: u64,
+    in_entity: bool,
+) -> (u32, u32, bool, u64) fails { Error } {
+    if pos >= end {
+        fail .UnexpectedEndOfStream { pos: compute_text_pos(st.doc.source, err_base + pos) }
+    }
+    let q: u8 = bs[pos]
+    if q != 34u8 && q != 39u8 {
+        fail .MalformedSyntax { message: "expected quote", pos: compute_text_pos(st.doc.source, err_base + pos) }
+    }
+    let val_start: u64 = pos + 1u64
+    let i: u64 = val_start
+    while i < end {
+        let b: u8 = bs[i]
+        let cls: u8 = XML_ATTR_STOP[b.to_u64()]
+        if cls == 0u8 {
+            i += 1u64
+        } else if b == q {
+            // Fast path: clean attribute with no `&`, `\r`, `\n`, `\t`, `<`, or invalid XML chars!
+            if !in_entity {
+                return (val_start.to_u32(), i.to_u32(), false, i + 1u64)
+            }
+            let (o0, o1) = intern_owned_slice(mut st.doc, src, val_start, i)
+            return (o0, o1, true, i + 1u64)
+        } else if cls == 1u8 || cls == 2u8 {
+            // The other quote character (not matching `q`) is plain text
+            i += 1u64
+        } else if cls == 5u8 {
+            // 0xEF: check U+FFFE / U+FFFF
+            if i + 2u64 < end && bs[i + 1u64] == 0xBFu8 && (bs[i + 2u64] == 0xBEu8 || bs[i + 2u64] == 0xBFu8) {
+                let cp: u32 = if bs[i + 2u64] == 0xBEu8 { 0xFFFEu32 } else { 0xFFFFu32 }
+                fail .NonXmlChar { scalar: cp, pos: compute_text_pos(st.doc.source, err_base + i) }
+            }
+            i += 1u64
+        } else if cls == 4u8 {
+            fail .InvalidAttributeValue { pos: compute_text_pos(st.doc.source, err_base + i) }
+        } else if cls == 6u8 {
+            fail .NonXmlChar { scalar: b.to_u32(), pos: compute_text_pos(st.doc.source, err_base + i) }
+        } else {
+            // cls == 3: `&`, `\t`, `\n`, or `\r` -> find closing quote and run full normalization
+            let q_pos: u64 = std.bytes.find_byte(bs, i, end, q)
+            if q_pos >= end {
+                fail .UnexpectedEndOfStream { pos: compute_text_pos(st.doc.source, err_base + pos) }
+            }
+            let buf: str = std.text.with_capacity(q_pos - val_start)
+            if i > val_start {
+                buf.push(src[val_start..i])
+            }
+            normalize_attr_into(mut st, src, i, q_pos, err_base + i, mut buf)?
+            let (o0, o1) = intern_owned_str(mut st.doc, buf)
+            return (o0, o1, true, q_pos + 1u64)
+        }
+    }
+    fail .UnexpectedEndOfStream { pos: compute_text_pos(st.doc.source, err_base + pos) }
+}
+
+/// Parses a quoted string (`"..."` or `'...'`), returning `(raw_start, raw_end, next_pos)`.
+priv fn read_quoted_span(bs: [u8], pos: u64, end: u64, err_src: str, err_base: u64) -> (u64, u64, u64) fails { Error } {
     if pos >= end {
         fail .UnexpectedEndOfStream { pos: compute_text_pos(err_src, err_base + pos) }
     }
-    let q: u8 = src.byte(pos)
+    let q: u8 = bs[pos]
     if q != 34u8 && q != 39u8 {
         fail .MalformedSyntax { message: "expected quote", pos: compute_text_pos(err_src, err_base + pos) }
     }
     let start: u64 = pos + 1u64
-    let i: u64 = start
-    while i < end && src.byte(i) != q {
-        i += 1u64
-    }
+    let i: u64 = std.bytes.find_byte(bs, start, end, q)
     if i >= end {
         fail .UnexpectedEndOfStream { pos: compute_text_pos(err_src, err_base + pos) }
     }
-    (src[start..i].clone(), start, i, i + 1u64)
+    (start, i, i + 1u64)
 }
 
 /// Parses an XML declaration `<?xml version="1.0" ... ?>` at byte `pos`.
-priv fn parse_xml_decl(mut st: ParserState, src: str, pos: u64, end: u64) -> u64 fails { Error } {
+priv fn parse_xml_decl(mut st: ParserState, src: str, bs: [u8], pos: u64, end: u64) -> u64 fails { Error } {
     let i: u64 = pos + 5u64 // after `<?xml`
-    if i >= end || !is_xml_space_byte(src.byte(i)) {
+    if i >= end || !is_xml_space_byte(bs[i]) {
         fail .MalformedSyntax { message: "expected whitespace after <?xml", pos: compute_text_pos(src, i) }
     }
-    i = skip_ws(src, i, end)
+    i = skip_ws_bytes(bs, i, end)
     // Required `version`
-    let (vname, after_vname) = read_xml_name(src, i, end, src, 0u64)?
-    if vname != "version" {
+    let after_vname: u64 = read_xml_name_span(src, bs, i, end, src, 0u64)?
+    if !std.bytes.eq(bs[i..after_vname], "version") {
         fail .MalformedSyntax { message: "expected 'version' in XML declaration", pos: compute_text_pos(src, i) }
     }
-    i = skip_ws(src, after_vname, end)
-    if i >= end || src.byte(i) != 61u8 {
+    i = skip_ws_bytes(bs, after_vname, end)
+    if i >= end || bs[i] != 61u8 {
         fail .MalformedSyntax { message: "expected '=' after version", pos: compute_text_pos(src, i) }
     }
-    i = skip_ws(src, i + 1u64, end)
-    let (ver, _, _, after_ver) = read_quoted(src, i, end, src, 0u64)?
+    i = skip_ws_bytes(bs, i + 1u64, end)
+    let (vs, ve, after_ver) = read_quoted_span(bs, i, end, src, 0u64)?
+    let ver: str = src[vs..ve].clone()
     if !ver.starts_with("1.") || ver.len() < 3u64 {
         fail .MalformedSyntax { message: "unsupported XML version", pos: compute_text_pos(src, i) }
     }
     st.doc.xml_version = ver
     i = after_ver
 
-    let had_ws: bool = i < end && is_xml_space_byte(src.byte(i))
-    i = skip_ws(src, i, end)
+    let had_ws: bool = i < end && is_xml_space_byte(bs[i])
+    i = skip_ws_bytes(bs, i, end)
     // Optional `encoding`
-    if had_ws && i + 8u64 <= end && src[i..i + 8u64] == "encoding" {
-        let (ename, after_ename) = read_xml_name(src, i, end, src, 0u64)?
-        if ename == "encoding" {
-            i = skip_ws(src, after_ename, end)
-            if i >= end || src.byte(i) != 61u8 {
+    if had_ws && i + 8u64 <= end && std.bytes.eq(bs[i..i + 8u64], "encoding") {
+        let after_ename: u64 = read_xml_name_span(src, bs, i, end, src, 0u64)?
+        if after_ename - i == 8u64 {
+            i = skip_ws_bytes(bs, after_ename, end)
+            if i >= end || bs[i] != 61u8 {
                 fail .MalformedSyntax { message: "expected '=' after encoding", pos: compute_text_pos(src, i) }
             }
-            i = skip_ws(src, i + 1u64, end)
-            let (enc_val, _, _, after_enc) = read_quoted(src, i, end, src, 0u64)?
-            if enc_val.is_empty() {
+            i = skip_ws_bytes(bs, i + 1u64, end)
+            let (es, ee, after_enc) = read_quoted_span(bs, i, end, src, 0u64)?
+            if es == ee {
                 fail .MalformedSyntax { message: "empty encoding in XML declaration", pos: compute_text_pos(src, i) }
             }
-            st.doc.declared_encoding = .Some(enc_val)
+            st.doc.declared_encoding = .Some(src[es..ee].clone())
             i = after_enc
-            had_ws = i < end && is_xml_space_byte(src.byte(i))
-            i = skip_ws(src, i, end)
+            had_ws = i < end && is_xml_space_byte(bs[i])
+            i = skip_ws_bytes(bs, i, end)
         }
     }
     // Optional `standalone`
-    if had_ws && i + 10u64 <= end && src[i..i + 10u64] == "standalone" {
-        let (sname, after_sname) = read_xml_name(src, i, end, src, 0u64)?
-        if sname == "standalone" {
-            i = skip_ws(src, after_sname, end)
-            if i >= end || src.byte(i) != 61u8 {
+    if had_ws && i + 10u64 <= end && std.bytes.eq(bs[i..i + 10u64], "standalone") {
+        let after_sname: u64 = read_xml_name_span(src, bs, i, end, src, 0u64)?
+        if after_sname - i == 10u64 {
+            i = skip_ws_bytes(bs, after_sname, end)
+            if i >= end || bs[i] != 61u8 {
                 fail .MalformedSyntax { message: "expected '=' after standalone", pos: compute_text_pos(src, i) }
             }
-            i = skip_ws(src, i + 1u64, end)
-            let (sa_val, _, _, after_sa) = read_quoted(src, i, end, src, 0u64)?
-            if sa_val == "yes" {
+            i = skip_ws_bytes(bs, i + 1u64, end)
+            let (sas, sae, after_sa) = read_quoted_span(bs, i, end, src, 0u64)?
+            if std.bytes.eq(bs[sas..sae], "yes") {
                 st.doc.standalone = .Some(true)
-            } else if sa_val == "no" {
+            } else if std.bytes.eq(bs[sas..sae], "no") {
                 st.doc.standalone = .Some(false)
             } else {
                 fail .MalformedSyntax { message: "standalone must be 'yes' or 'no'", pos: compute_text_pos(src, i) }
             }
-            i = skip_ws(src, after_sa, end)
+            i = skip_ws_bytes(bs, after_sa, end)
         }
     }
-    if i + 1u64 >= end || src.byte(i) != 63u8 || src.byte(i + 1u64) != 62u8 {
+    if i + 1u64 >= end || bs[i] != 63u8 || bs[i + 1u64] != 62u8 {
         fail .MalformedSyntax { message: "expected '?>' closing XML declaration", pos: compute_text_pos(src, i) }
     }
     i + 2u64
 }
 
 /// Parses a comment `<!-- ... -->` starting at `pos` (`<`), returning next byte offset.
-priv fn parse_comment(mut st: ParserState, src: str, pos: u64, end: u64, err_base: u64, emit: bool) -> u64 fails { Error } {
+priv fn parse_comment(mut st: ParserState, src: str, bs: [u8], pos: u64, end: u64, err_base: u64, emit: bool, in_entity: bool) -> u64 fails { Error } {
     let body_start: u64 = pos + 4u64
     let i: u64 = body_start
     while i + 2u64 < end {
-        if src.byte(i) == 45u8 && src.byte(i + 1u64) == 45u8 {
-            if src.byte(i + 2u64) == 62u8 {
-                validate_xml_slice(src, body_start, i)?
+        let dash: u64 = std.bytes.find_byte(bs, i, end, 45u8)
+        if dash + 2u64 >= end {
+            break
+        }
+        if bs[dash + 1u64] == 45u8 {
+            if bs[dash + 2u64] == 62u8 {
+                validate_xml_bytes(bs, body_start, dash, st.doc.source, err_base)?
                 if emit {
                     st.last_was_text = false
-                    let body: str = normalize_line_endings(src[body_start..i].clone())
+                    let has_cr: bool = std.bytes.find_byte(bs, body_start, dash, 0x0Du8) < dash
+                    let owned: bool = in_entity || has_cr
+                    let (m0, m1): (u32, u32) = if has_cr {
+                        let o0: u32 = st.doc.owned_text.len().to_u32()
+                        push_normalized_line_endings(src, bs, body_start, dash, mut st.doc.owned_text)
+                        (o0, st.doc.owned_text.len().to_u32())
+                    } else if in_entity {
+                        intern_owned_slice(mut st.doc, src, body_start, dash)
+                    } else {
+                        (body_start.to_u32(), dash.to_u32())
+                    }
                     let rec: NodeRecord = NodeRecord {
                         node_type: .Comment,
-                        parent: .None,
-                        first_child: .None,
-                        last_child: .None,
-                        prev_sibling: .None,
-                        next_sibling: .None,
-                        next_subtree: .None,
-                        namespace_idx: .None,
-                        prefix: .None,
-                        local: "",
-                        attr_start: 0u64,
-                        attr_end: 0u64,
-                        ns_start: 0u64,
-                        ns_end: 0u64,
-                        text: body,
-                        pi_value: .None,
-                        span: Span.new(err_base + pos, err_base + i + 3u64),
+                        flags: if owned { NODE_FLAG_MAIN_OWNED } else { 0u8 },
+                        parent: NONE_U32,
+                        first_child: NONE_U32,
+                        last_child: NONE_U32,
+                        prev_sibling: NONE_U32,
+                        next_sibling: NONE_U32,
+                        next_subtree: NONE_U32,
+                        namespace_idx: NONE_U32,
+                        attr_start: 0u32,
+                        attr_end: 0u32,
+                        ns_start: 0u32,
+                        ns_end: 0u32,
+                        main_start: m0,
+                        main_end: m1,
+                        extra_start: 0u32,
+                        extra_end: 0u32,
+                        span_start: (err_base + pos).to_u32(),
+                        span_end: (err_base + dash + 3u64).to_u32(),
                     }
                     let _ = append_node(mut st, move rec, false, err_base + pos)?
                 }
-                return i + 3u64
+                return dash + 3u64
             } else {
-                // `--` not followed by `>` is forbidden inside XML comments (also catches `--->`)
-                fail .InvalidComment { pos: compute_text_pos(st.doc.source, err_base + i) }
+                fail .InvalidComment { pos: compute_text_pos(st.doc.source, err_base + dash) }
             }
         }
-        i += 1u64
+        i = dash + 1u64
     }
     fail .UnexpectedEndOfStream { pos: compute_text_pos(st.doc.source, err_base + pos) }
 }
 
 /// Parses a Processing Instruction `<?target [ws data]?>` starting at `pos` (`<`).
-priv fn parse_pi(mut st: ParserState, src: str, pos: u64, end: u64, err_base: u64, emit: bool) -> u64 fails { Error } {
+priv fn parse_pi(mut st: ParserState, src: str, bs: [u8], pos: u64, end: u64, err_base: u64, emit: bool, in_entity: bool) -> u64 fails { Error } {
     let target_start: u64 = pos + 2u64
-    let (target, after_target) = read_xml_name(src, target_start, end, st.doc.source, err_base)?
-    if is_ascii_xml_ci(target) {
+    let after_target: u64 = read_xml_name_span(src, bs, target_start, end, st.doc.source, err_base)?
+    if is_ascii_xml_ci_bytes(bs, target_start, after_target) {
         fail .UnexpectedDeclaration { pos: compute_text_pos(st.doc.source, err_base + pos) }
     }
     let i: u64 = after_target
-    if i + 1u64 < end && src.byte(i) == 63u8 && src.byte(i + 1u64) == 62u8 {
+    if i + 1u64 < end && bs[i] == 63u8 && bs[i + 1u64] == 62u8 {
         if emit {
             st.last_was_text = false
+            let (m0, m1): (u32, u32) = if in_entity {
+                intern_owned_slice(mut st.doc, src, target_start, after_target)
+            } else {
+                (target_start.to_u32(), after_target.to_u32())
+            }
             let rec: NodeRecord = NodeRecord {
                 node_type: .PI,
-                parent: .None,
-                first_child: .None,
-                last_child: .None,
-                prev_sibling: .None,
-                next_sibling: .None,
-                next_subtree: .None,
-                namespace_idx: .None,
-                prefix: .None,
-                local: "",
-                attr_start: 0u64,
-                attr_end: 0u64,
-                ns_start: 0u64,
-                ns_end: 0u64,
-                text: target,
-                pi_value: .None,
-                span: Span.new(err_base + pos, err_base + i + 2u64),
+                flags: if in_entity { NODE_FLAG_MAIN_OWNED } else { 0u8 },
+                parent: NONE_U32,
+                first_child: NONE_U32,
+                last_child: NONE_U32,
+                prev_sibling: NONE_U32,
+                next_sibling: NONE_U32,
+                next_subtree: NONE_U32,
+                namespace_idx: NONE_U32,
+                attr_start: 0u32,
+                attr_end: 0u32,
+                ns_start: 0u32,
+                ns_end: 0u32,
+                main_start: m0,
+                main_end: m1,
+                extra_start: 0u32,
+                extra_end: 0u32,
+                span_start: (err_base + pos).to_u32(),
+                span_end: (err_base + i + 2u64).to_u32(),
             }
             let _ = append_node(mut st, move rec, false, err_base + pos)?
         }
         return i + 2u64
     }
     // XML 1.0 requires whitespace between PI target and data
-    if i >= end || !is_xml_space_byte(src.byte(i)) {
+    if i >= end || !is_xml_space_byte(bs[i]) {
         fail .InvalidPi { pos: compute_text_pos(st.doc.source, err_base + i) }
     }
-    let data_start: u64 = skip_ws(src, i, end)
+    let data_start: u64 = skip_ws_bytes(bs, i, end)
     let j: u64 = data_start
     while j + 1u64 < end {
-        if src.byte(j) == 63u8 && src.byte(j + 1u64) == 62u8 {
-            validate_xml_slice(src, data_start, j)?
+        let qm: u64 = std.bytes.find_byte(bs, j, end, 63u8)
+        if qm + 1u64 >= end {
+            break
+        }
+        if bs[qm + 1u64] == 62u8 {
+            validate_xml_bytes(bs, data_start, qm, st.doc.source, err_base)?
             if emit {
                 st.last_was_text = false
-                let val_opt: Option<str> = if j == data_start {
-                    .None
+                let flags: u8 = if in_entity { NODE_FLAG_MAIN_OWNED } else { 0u8 }
+                let (m0, m1): (u32, u32) = if in_entity {
+                    intern_owned_slice(mut st.doc, src, target_start, after_target)
                 } else {
-                    .Some(normalize_line_endings(src[data_start..j].clone()))
+                    (target_start.to_u32(), after_target.to_u32())
+                }
+                let e0: u32 = 0u32
+                let e1: u32 = 0u32
+                if qm > data_start {
+                    flags = flags | NODE_FLAG_HAS_PI_VAL
+                    let has_cr: bool = std.bytes.find_byte(bs, data_start, qm, 0x0Du8) < qm
+                    if has_cr {
+                        flags = flags | NODE_FLAG_EXTRA_OWNED
+                        e0 = st.doc.owned_text.len().to_u32()
+                        push_normalized_line_endings(src, bs, data_start, qm, mut st.doc.owned_text)
+                        e1 = st.doc.owned_text.len().to_u32()
+                    } else if in_entity {
+                        flags = flags | NODE_FLAG_EXTRA_OWNED
+                        let (o0, o1) = intern_owned_slice(mut st.doc, src, data_start, qm)
+                        e0 = o0
+                        e1 = o1
+                    } else {
+                        e0 = data_start.to_u32()
+                        e1 = qm.to_u32()
+                    }
                 }
                 let rec: NodeRecord = NodeRecord {
                     node_type: .PI,
-                    parent: .None,
-                    first_child: .None,
-                    last_child: .None,
-                    prev_sibling: .None,
-                    next_sibling: .None,
-                    next_subtree: .None,
-                    namespace_idx: .None,
-                    prefix: .None,
-                    local: "",
-                    attr_start: 0u64,
-                    attr_end: 0u64,
-                    ns_start: 0u64,
-                    ns_end: 0u64,
-                    text: target,
-                    pi_value: val_opt,
-                    span: Span.new(err_base + pos, err_base + j + 2u64),
+                    flags,
+                    parent: NONE_U32,
+                    first_child: NONE_U32,
+                    last_child: NONE_U32,
+                    prev_sibling: NONE_U32,
+                    next_sibling: NONE_U32,
+                    next_subtree: NONE_U32,
+                    namespace_idx: NONE_U32,
+                    attr_start: 0u32,
+                    attr_end: 0u32,
+                    ns_start: 0u32,
+                    ns_end: 0u32,
+                    main_start: m0,
+                    main_end: m1,
+                    extra_start: e0,
+                    extra_end: e1,
+                    span_start: (err_base + pos).to_u32(),
+                    span_end: (err_base + qm + 2u64).to_u32(),
                 }
                 let _ = append_node(mut st, move rec, false, err_base + pos)?
             }
-            return j + 2u64
+            return qm + 2u64
         }
-        j += 1u64
+        j = qm + 1u64
     }
     fail .UnexpectedEndOfStream { pos: compute_text_pos(st.doc.source, err_base + pos) }
 }
 
 /// Parses `<!DOCTYPE ...>` including optional internal subset `<!ENTITY ...>` declarations.
-priv fn parse_doctype(mut st: ParserState, src: str, pos: u64, end: u64) -> u64 fails { Error } {
+priv fn parse_doctype(mut st: ParserState, src: str, bs: [u8], pos: u64, end: u64) -> u64 fails { Error } {
     if !st.opts.allow_dtd {
         fail .DtdDetected { pos: compute_text_pos(src, pos) }
     }
@@ -631,48 +894,48 @@ priv fn parse_doctype(mut st: ParserState, src: str, pos: u64, end: u64) -> u64 
     }
     st.seen_dtd = true
     let i: u64 = pos + 9u64 // after `<!DOCTYPE`
-    if i >= end || !is_xml_space_byte(src.byte(i)) {
+    if i >= end || !is_xml_space_byte(bs[i]) {
         fail .MalformedSyntax { message: "expected whitespace after <!DOCTYPE", pos: compute_text_pos(src, i) }
     }
-    i = skip_ws(src, i, end)
-    let (_, after_name) = read_xml_name(src, i, end, src, 0u64)?
-    i = skip_ws(src, after_name, end)
+    i = skip_ws_bytes(bs, i, end)
+    let after_name: u64 = read_xml_name_span(src, bs, i, end, src, 0u64)?
+    i = skip_ws_bytes(bs, after_name, end)
     // Optional ExternalID (`SYSTEM "..."` or `PUBLIC "..." "..."`)
-    if i + 6u64 <= end && src[i..i + 6u64] == "SYSTEM" {
-        i = skip_ws(src, i + 6u64, end)
-        let (_, _, _, after_sys) = read_quoted(src, i, end, src, 0u64)?
-        i = skip_ws(src, after_sys, end)
-    } else if i + 6u64 <= end && src[i..i + 6u64] == "PUBLIC" {
-        i = skip_ws(src, i + 6u64, end)
-        let (_, _, _, after_pub) = read_quoted(src, i, end, src, 0u64)?
-        i = skip_ws(src, after_pub, end)
-        let (_, _, _, after_sys) = read_quoted(src, i, end, src, 0u64)?
-        i = skip_ws(src, after_sys, end)
+    if i + 6u64 <= end && std.bytes.eq(bs[i..i + 6u64], "SYSTEM") {
+        i = skip_ws_bytes(bs, i + 6u64, end)
+        let (_, _, after_sys) = read_quoted_span(bs, i, end, src, 0u64)?
+        i = skip_ws_bytes(bs, after_sys, end)
+    } else if i + 6u64 <= end && std.bytes.eq(bs[i..i + 6u64], "PUBLIC") {
+        i = skip_ws_bytes(bs, i + 6u64, end)
+        let (_, _, after_pub) = read_quoted_span(bs, i, end, src, 0u64)?
+        i = skip_ws_bytes(bs, after_pub, end)
+        let (_, _, after_sys) = read_quoted_span(bs, i, end, src, 0u64)?
+        i = skip_ws_bytes(bs, after_sys, end)
     }
     // Optional internal subset `[ ... ]`
-    if i < end && src.byte(i) == 91u8 { // '['
+    if i < end && bs[i] == 91u8 { // '['
         i += 1u64
         while i < end {
-            i = skip_ws(src, i, end)
+            i = skip_ws_bytes(bs, i, end)
             if i >= end {
                 fail .UnexpectedEndOfStream { pos: compute_text_pos(src, pos) }
             }
-            if src.byte(i) == 93u8 { // ']'
+            if bs[i] == 93u8 { // ']'
                 i += 1u64
                 break
-            } else if i + 4u64 <= end && src[i..i + 4u64] == "<!--" {
-                i = parse_comment(mut st, src, i, end, 0u64, false)?
-            } else if i + 2u64 <= end && src[i..i + 2u64] == "<?" {
-                i = parse_pi(mut st, src, i, end, 0u64, false)?
-            } else if i + 8u64 <= end && src[i..i + 8u64] == "<!ENTITY" {
-                i = parse_entity_decl(mut st, src, i, end)?
-            } else if i + 2u64 <= end && src[i..i + 2u64] == "<!" {
+            } else if i + 4u64 <= end && std.bytes.eq(bs[i..i + 4u64], "<!--") {
+                i = parse_comment(mut st, src, bs, i, end, 0u64, false, false)?
+            } else if i + 2u64 <= end && bs[i] == 60u8 && bs[i + 1u64] == 63u8 {
+                i = parse_pi(mut st, src, bs, i, end, 0u64, false, false)?
+            } else if i + 8u64 <= end && std.bytes.eq(bs[i..i + 8u64], "<!ENTITY") {
+                i = parse_entity_decl(mut st, src, bs, i, end)?
+            } else if i + 2u64 <= end && bs[i] == 60u8 && bs[i + 1u64] == 33u8 {
                 // Skip <!ELEMENT ...>, <!ATTLIST ...>, <!NOTATION ...> respecting quotes
                 i += 2u64
-                while i < end && src.byte(i) != 62u8 {
-                    let b: u8 = src.byte(i)
+                while i < end && bs[i] != 62u8 {
+                    let b: u8 = bs[i]
                     if b == 34u8 || b == 39u8 {
-                        let (_, _, _, after_q) = read_quoted(src, i, end, src, 0u64)?
+                        let (_, _, after_q) = read_quoted_span(bs, i, end, src, 0u64)?
                         i = after_q
                     } else {
                         i += 1u64
@@ -682,9 +945,8 @@ priv fn parse_doctype(mut st: ParserState, src: str, pos: u64, end: u64) -> u64 
                     fail .UnexpectedEndOfStream { pos: compute_text_pos(src, pos) }
                 }
                 i += 1u64
-            } else if src.byte(i) == 37u8 { // parameter entity ref `%name;`
-                let j: u64 = i + 1u64
-                while j < end && src.byte(j) != 59u8 { j += 1u64 }
+            } else if bs[i] == 37u8 { // parameter entity ref `%name;`
+                let j: u64 = std.bytes.find_byte(bs, i + 1u64, end, 59u8)
                 if j >= end {
                     fail .UnexpectedEndOfStream { pos: compute_text_pos(src, i) }
                 }
@@ -693,138 +955,171 @@ priv fn parse_doctype(mut st: ParserState, src: str, pos: u64, end: u64) -> u64 
                 fail .MalformedSyntax { message: "unexpected token in DTD internal subset", pos: compute_text_pos(src, i) }
             }
         }
-        i = skip_ws(src, i, end)
+        i = skip_ws_bytes(bs, i, end)
     }
-    if i >= end || src.byte(i) != 62u8 {
+    if i >= end || bs[i] != 62u8 {
         fail .MalformedSyntax { message: "expected '>' closing DOCTYPE", pos: compute_text_pos(src, i) }
     }
     i + 1u64
 }
 
-priv fn parse_entity_decl(mut st: ParserState, src: str, pos: u64, end: u64) -> u64 fails { Error } {
+priv fn parse_entity_decl(mut st: ParserState, src: str, bs: [u8], pos: u64, end: u64) -> u64 fails { Error } {
     let i: u64 = pos + 8u64 // after `<!ENTITY`
-    if i >= end || !is_xml_space_byte(src.byte(i)) {
+    if i >= end || !is_xml_space_byte(bs[i]) {
         fail .MalformedSyntax { message: "expected whitespace after <!ENTITY", pos: compute_text_pos(src, i) }
     }
-    i = skip_ws(src, i, end)
+    i = skip_ws_bytes(bs, i, end)
     let is_param: bool = false
-    if i < end && src.byte(i) == 37u8 { // '%'
+    if i < end && bs[i] == 37u8 { // '%'
         is_param = true
-        i = skip_ws(src, i + 1u64, end)
+        i = skip_ws_bytes(bs, i + 1u64, end)
     }
-    let (name, after_name) = read_xml_name(src, i, end, src, 0u64)?
-    i = skip_ws(src, after_name, end)
+    let after_name: u64 = read_xml_name_span(src, bs, i, end, src, 0u64)?
+    let name: str = src[i..after_name].clone()
+    i = skip_ws_bytes(bs, after_name, end)
     if i >= end {
         fail .UnexpectedEndOfStream { pos: compute_text_pos(src, pos) }
     }
-    let b: u8 = src.byte(i)
+    let b: u8 = bs[i]
     if b == 34u8 || b == 39u8 {
-        let (val, _, _, after_val) = read_quoted(src, i, end, src, 0u64)?
-        i = skip_ws(src, after_val, end)
+        let (vs, ve, after_val) = read_quoted_span(bs, i, end, src, 0u64)?
+        i = skip_ws_bytes(bs, after_val, end)
         if !is_param && find_entity(st, name) is .None {
-            st.entities.push(EntityDecl { name, value: val })
+            st.entities.push(EntityDecl { name, value: src[vs..ve].clone() })
         }
-    } else if i + 6u64 <= end && src[i..i + 6u64] == "SYSTEM" {
-        i = skip_ws(src, i + 6u64, end)
-        let (_, _, _, after_sys) = read_quoted(src, i, end, src, 0u64)?
-        i = skip_ws(src, after_sys, end)
-        if i + 5u64 <= end && src[i..i + 5u64] == "NDATA" {
-            i = skip_ws(src, i + 5u64, end)
-            let (_, after_nd) = read_xml_name(src, i, end, src, 0u64)?
-            i = skip_ws(src, after_nd, end)
+    } else if i + 6u64 <= end && std.bytes.eq(bs[i..i + 6u64], "SYSTEM") {
+        i = skip_ws_bytes(bs, i + 6u64, end)
+        let (_, _, after_sys) = read_quoted_span(bs, i, end, src, 0u64)?
+        i = skip_ws_bytes(bs, after_sys, end)
+        if i + 5u64 <= end && std.bytes.eq(bs[i..i + 5u64], "NDATA") {
+            i = skip_ws_bytes(bs, i + 5u64, end)
+            let after_nd: u64 = read_xml_name_span(src, bs, i, end, src, 0u64)?
+            i = skip_ws_bytes(bs, after_nd, end)
         }
-    } else if i + 6u64 <= end && src[i..i + 6u64] == "PUBLIC" {
-        i = skip_ws(src, i + 6u64, end)
-        let (_, _, _, after_pub) = read_quoted(src, i, end, src, 0u64)?
-        i = skip_ws(src, after_pub, end)
-        let (_, _, _, after_sys) = read_quoted(src, i, end, src, 0u64)?
-        i = skip_ws(src, after_sys, end)
-        if i + 5u64 <= end && src[i..i + 5u64] == "NDATA" {
-            i = skip_ws(src, i + 5u64, end)
-            let (_, after_nd) = read_xml_name(src, i, end, src, 0u64)?
-            i = skip_ws(src, after_nd, end)
+    } else if i + 6u64 <= end && std.bytes.eq(bs[i..i + 6u64], "PUBLIC") {
+        i = skip_ws_bytes(bs, i + 6u64, end)
+        let (_, _, after_pub) = read_quoted_span(bs, i, end, src, 0u64)?
+        i = skip_ws_bytes(bs, after_pub, end)
+        let (_, _, after_sys) = read_quoted_span(bs, i, end, src, 0u64)?
+        i = skip_ws_bytes(bs, after_sys, end)
+        if i + 5u64 <= end && std.bytes.eq(bs[i..i + 5u64], "NDATA") {
+            i = skip_ws_bytes(bs, i + 5u64, end)
+            let after_nd: u64 = read_xml_name_span(src, bs, i, end, src, 0u64)?
+            i = skip_ws_bytes(bs, after_nd, end)
         }
     } else {
         fail .MalformedSyntax { message: "expected entity value or ExternalID", pos: compute_text_pos(src, i) }
     }
-    if i >= end || src.byte(i) != 62u8 {
+    if i >= end || bs[i] != 62u8 {
         fail .MalformedSyntax { message: "expected '>' closing <!ENTITY>", pos: compute_text_pos(src, i) }
     }
     i + 1u64
 }
 
 /// Parses a CDATA section `<![CDATA[...]]>` starting at `pos` (`<`).
-priv fn parse_cdata(mut st: ParserState, src: str, pos: u64, end: u64, err_base: u64) -> u64 fails { Error } {
+priv fn parse_cdata(mut st: ParserState, src: str, bs: [u8], pos: u64, end: u64, err_base: u64, in_entity: bool) -> u64 fails { Error } {
     let body_start: u64 = pos + 9u64
     let i: u64 = body_start
     while i + 2u64 < end {
-        if src.byte(i) == 93u8 && src.byte(i + 1u64) == 93u8 && src.byte(i + 2u64) == 62u8 {
-            validate_xml_slice(src, body_start, i)?
-            let body: str = normalize_line_endings(src[body_start..i].clone())
-            append_text_node(mut st, body, Span.new(err_base + pos, err_base + i + 3u64))?
-            return i + 3u64
+        let rb: u64 = std.bytes.find_byte(bs, i, end, 93u8)
+        if rb + 2u64 >= end {
+            break
         }
-        i += 1u64
+        if bs[rb + 1u64] == 93u8 && bs[rb + 2u64] == 62u8 {
+            validate_xml_bytes(bs, body_start, rb, st.doc.source, err_base)?
+            let has_cr: bool = std.bytes.find_byte(bs, body_start, rb, 0x0Du8) < rb
+            if has_cr {
+                let norm: str = std.text.with_capacity(rb - body_start)
+                push_normalized_line_endings(src, bs, body_start, rb, mut norm)
+                append_text_str(mut st, norm, err_base + pos, err_base + rb + 3u64)?
+            } else {
+                append_text_span(mut st, src, body_start, rb, in_entity, err_base + pos, err_base + rb + 3u64)?
+            }
+            return rb + 3u64
+        }
+        i = rb + 1u64
     }
     fail .UnexpectedEndOfStream { pos: compute_text_pos(st.doc.source, err_base + pos) }
 }
 
-/// Looks up a namespace index in `[ns_start..ns_end)` by prefix (`""` means default namespace).
-priv fn lookup_ns_in_range(doc: Document, ns_start: u64, ns_end: u64, prefix: str) -> Option<u64> {
-    let want: Option<str> = if prefix.is_empty() { .None } else { .Some(prefix.clone()) }
+/// Zero-allocation namespace lookup in `[ns_start..ns_end)` by prefix `[u8]` slice (empty = default ns).
+priv fn lookup_ns_in_range_bytes(doc: Document, ns_start: u64, ns_end: u64, prefix: [u8]) -> u32 {
+    let is_empty: bool = prefix.len == 0u64
     for k in ns_start..ns_end {
-        let ns_idx: u64 = doc.ns_bindings[k]
-        if doc.namespaces[ns_idx].prefix == want {
-            return .Some(ns_idx)
+        let ns_idx: u32 = doc.ns_bindings[k]
+        match doc.namespaces[ns_idx.to_u64()].prefix {
+            .None => {
+                if is_empty {
+                    return ns_idx
+                }
+            },
+            .Some(p) => {
+                if !is_empty {
+                    let pb: [u8] = p
+                    if std.bytes.eq(pb, prefix) {
+                        return ns_idx
+                    }
+                }
+            },
         }
     }
-    .None
+    NONE_U32
 }
 
-priv fn push_namespace_record(mut st: ParserState, prefix: Option<str>, uri: str, err_pos: u64) -> u64 fails { Error } {
-    // Reuse existing identical (prefix, uri) record to keep arena compact
+priv fn push_namespace_record(mut st: ParserState, prefix: Option<str>, uri: str, err_pos: u64) -> u32 fails { Error } {
     for i in 0u64..st.doc.namespaces.len() {
         if st.doc.namespaces[i].prefix == prefix && st.doc.namespaces[i].uri == uri {
-            return i
+            return i.to_u32()
         }
     }
     if st.doc.namespaces.len() >= st.opts.max_namespaces {
         fail .NamespacesLimitReached { pos: compute_text_pos(st.doc.source, err_pos) }
     }
-    let idx: u64 = st.doc.namespaces.len()
+    let idx: u32 = st.doc.namespaces.len().to_u32()
     st.doc.namespaces.push(Namespace { prefix: prefix.clone(), uri: uri.clone() })
     idx
 }
 
-priv fn parse_start_or_empty_tag(mut st: ParserState, src: str, pos: u64, end: u64, err_base: u64) -> u64 fails { Error } {
+@inline
+priv fn is_xml_bytes(b: [u8]) -> bool {
+    b.len == 3u64 && b[0u64] == 120u8 && b[1u64] == 109u8 && b[2u64] == 108u8
+}
+
+@inline
+priv fn is_xmlns_bytes(b: [u8]) -> bool {
+    b.len == 5u64 && b[0u64] == 120u8 && b[1u64] == 109u8 && b[2u64] == 108u8 && b[3u64] == 110u8 && b[4u64] == 115u8
+}
+
+priv fn parse_start_or_empty_tag(mut st: ParserState, src: str, bs: [u8], pos: u64, end: u64, err_base: u64, in_entity: bool) -> u64 fails { Error } {
     st.last_was_text = false
-    if st.parent_id.index == 0u64 {
+    if st.parent_id == 0u32 {
         if st.seen_root_element {
             fail .MultipleRootNodes { pos: compute_text_pos(st.doc.source, err_base + pos) }
         }
         st.seen_root_element = true
     }
-    let (tag_prefix, tag_local, after_qname) = read_qname(src, pos + 1u64, end, st.doc.source, err_base)?
-    if tag_prefix == "xmlns" {
+    let (tp0, tp1, tl0, tl1, after_qname) = read_qname_spans(src, bs, pos + 1u64, end, st.doc.source, err_base)?
+    let tag_pref_bs: [u8] = bs[tp0..tp1]
+    if is_xmlns_bytes(tag_pref_bs) {
         fail .InvalidElementNamePrefix { pos: compute_text_pos(st.doc.source, err_base + pos + 1u64) }
     }
     let ns_own_start: u64 = st.doc.ns_bindings.len()
     let seen_xml_ns_decl: bool = false
-    let pending_attrs: Vec<PendingAttr> = []
+    st.pending_attrs.clear()
     let i: u64 = after_qname
     let is_empty: bool = false
     while i < end {
-        let had_ws: bool = is_xml_space_byte(src.byte(i))
-        i = skip_ws(src, i, end)
+        let had_ws: bool = is_xml_space_byte(bs[i])
+        i = skip_ws_bytes(bs, i, end)
         if i >= end {
             fail .UnexpectedEndOfStream { pos: compute_text_pos(st.doc.source, err_base + pos) }
         }
-        let b: u8 = src.byte(i)
+        let b: u8 = bs[i]
         if b == 62u8 { // '>'
             i += 1u64
             break
         } else if b == 47u8 { // '/>'
-            if i + 1u64 >= end || src.byte(i + 1u64) != 62u8 {
+            if i + 1u64 >= end || bs[i + 1u64] != 62u8 {
                 fail .MalformedSyntax { message: "expected '>' after '/'", pos: compute_text_pos(st.doc.source, err_base + i) }
             }
             is_empty = true
@@ -835,31 +1130,36 @@ priv fn parse_start_or_empty_tag(mut st: ParserState, src: str, pos: u64, end: u
             fail .MalformedSyntax { message: "expected whitespace before attribute", pos: compute_text_pos(st.doc.source, err_base + i) }
         }
         let attr_start: u64 = i
-        let (aprefix, alocal, after_aname) = read_qname(src, i, end, st.doc.source, err_base)?
-        i = skip_ws(src, after_aname, end)
-        if i >= end || src.byte(i) != 61u8 {
+        let (ap0, ap1, al0, al1, after_aname) = read_qname_spans(src, bs, i, end, st.doc.source, err_base)?
+        i = skip_ws_bytes(bs, after_aname, end)
+        if i >= end || bs[i] != 61u8 {
             fail .MalformedSyntax { message: "expected '=' after attribute name", pos: compute_text_pos(st.doc.source, err_base + i) }
         }
-        i = skip_ws(src, i + 1u64, end)
-        let (raw_val, val_start, _, after_val) = read_quoted(src, i, end, st.doc.source, err_base)?
-        let attr_span: Span = Span.new(err_base + attr_start, err_base + after_val)
-        let norm_val: str = normalize_attr_value(mut st, raw_val, err_base + val_start)?
+        i = skip_ws_bytes(bs, i + 1u64, end)
+        let (vs, ve, val_owned, after_val) = read_attr_value_fast(mut st, src, bs, i, end, err_base, in_entity)?
         i = after_val
 
+        let ap_bs: [u8] = bs[ap0..ap1]
+        let al_bs: [u8] = bs[al0..al1]
         // Namespace declaration handling (Namespaces in XML 1.0)
-        if aprefix == "xmlns" {
+        if is_xmlns_bytes(ap_bs) {
+            let norm_val: str = if val_owned {
+                st.doc.owned_text[vs.to_u64()..ve.to_u64()].clone()
+            } else {
+                src[vs.to_u64()..ve.to_u64()].clone()
+            }
             if norm_val == NS_XMLNS_URI {
                 fail .UnexpectedXmlnsUri { pos: compute_text_pos(st.doc.source, err_base + attr_start) }
             }
-            if alocal == "xmlns" {
+            if is_xmlns_bytes(al_bs) {
                 fail .InvalidElementNamePrefix { pos: compute_text_pos(st.doc.source, err_base + attr_start) }
             }
-            if alocal == "xml" {
+            if is_xml_bytes(al_bs) {
                 if norm_val != NS_XML_URI {
                     fail .InvalidXmlPrefixUri { pos: compute_text_pos(st.doc.source, err_base + attr_start) }
                 }
                 if seen_xml_ns_decl {
-                    fail .DuplicatedNamespace { name: alocal, pos: compute_text_pos(st.doc.source, err_base + attr_start) }
+                    fail .DuplicatedNamespace { name: "xml", pos: compute_text_pos(st.doc.source, err_base + attr_start) }
                 }
                 seen_xml_ns_decl = true
             } else {
@@ -870,34 +1170,58 @@ priv fn parse_start_or_empty_tag(mut st: ParserState, src: str, pos: u64, end: u
                     fail .MalformedSyntax { message: "prefixed namespace cannot be unbound in XML 1.0", pos: compute_text_pos(st.doc.source, err_base + attr_start) }
                 }
             }
-            if lookup_ns_in_range(st.doc, ns_own_start, st.doc.ns_bindings.len(), alocal) is .Some(_) {
-                fail .DuplicatedNamespace { name: alocal, pos: compute_text_pos(st.doc.source, err_base + attr_start) }
+            if lookup_ns_in_range_bytes(st.doc, ns_own_start, st.doc.ns_bindings.len(), al_bs) != NONE_U32 {
+                fail .DuplicatedNamespace { name: src[al0..al1].clone(), pos: compute_text_pos(st.doc.source, err_base + attr_start) }
             }
             if norm_val != NS_XML_URI {
-                let ns_idx: u64 = push_namespace_record(mut st, .Some(alocal), norm_val, err_base + attr_start)?
+                let ns_idx: u32 = push_namespace_record(mut st, .Some(src[al0..al1].clone()), norm_val, err_base + attr_start)?
                 st.doc.ns_bindings.push(ns_idx)
             }
-        } else if aprefix.is_empty() && alocal == "xmlns" {
+        } else if ap0 == ap1 && is_xmlns_bytes(al_bs) {
+            let norm_val: str = if val_owned {
+                st.doc.owned_text[vs.to_u64()..ve.to_u64()].clone()
+            } else {
+                src[vs.to_u64()..ve.to_u64()].clone()
+            }
             if norm_val == NS_XML_URI {
                 fail .UnexpectedXmlUri { pos: compute_text_pos(st.doc.source, err_base + attr_start) }
             }
             if norm_val == NS_XMLNS_URI {
                 fail .UnexpectedXmlnsUri { pos: compute_text_pos(st.doc.source, err_base + attr_start) }
             }
-            if lookup_ns_in_range(st.doc, ns_own_start, st.doc.ns_bindings.len(), "") is .Some(_) {
+            let empty_b: [u8] = ""
+            if lookup_ns_in_range_bytes(st.doc, ns_own_start, st.doc.ns_bindings.len(), empty_b) != NONE_U32 {
                 fail .DuplicatedNamespace { name: "", pos: compute_text_pos(st.doc.source, err_base + attr_start) }
             }
-            let ns_idx: u64 = push_namespace_record(mut st, .None, norm_val, err_base + attr_start)?
+            let ns_idx: u32 = push_namespace_record(mut st, .None, norm_val, err_base + attr_start)?
             st.doc.ns_bindings.push(ns_idx)
         } else {
-            if pending_attrs.len() >= st.opts.max_attributes_per_element {
+            if st.pending_attrs.len() >= st.opts.max_attributes_per_element {
                 fail .AttributesLimitReached { pos: compute_text_pos(st.doc.source, err_base + attr_start) }
             }
-            pending_attrs.push(PendingAttr {
-                prefix: aprefix,
-                local: alocal,
-                value: norm_val,
-                span: attr_span,
+            let aflags: u32 = (if val_owned { ATTR_FLAG_VAL_OWNED } else { 0u32 })
+                | (if ap0 < ap1 { ATTR_FLAG_HAS_PREFIX } else { 0u32 })
+                | (if in_entity { ATTR_FLAG_NAME_OWNED } else { 0u32 })
+            let (rps, rpe): (u32, u32) = if in_entity && ap0 < ap1 {
+                intern_owned_slice(mut st.doc, src, ap0, ap1)
+            } else {
+                (ap0.to_u32(), ap1.to_u32())
+            }
+            let (rls, rle): (u32, u32) = if in_entity {
+                intern_owned_slice(mut st.doc, src, al0, al1)
+            } else {
+                (al0.to_u32(), al1.to_u32())
+            }
+            st.pending_attrs.push(PendingAttr {
+                flags: aflags,
+                prefix_start: rps,
+                prefix_end: rpe,
+                local_start: rls,
+                local_end: rle,
+                val_start: vs,
+                val_end: ve,
+                span_start: (err_base + attr_start).to_u32(),
+                span_end: (err_base + after_val).to_u32(),
             })
         }
     }
@@ -906,21 +1230,27 @@ priv fn parse_start_or_empty_tag(mut st: ParserState, src: str, pos: u64, end: u
     let ns_own_end: u64 = st.doc.ns_bindings.len()
     let elem_ns_start: u64 = ns_own_start
     let elem_ns_end: u64 = ns_own_end
-    let parent_idx: u64 = st.parent_id.index
+    let parent_idx: u64 = st.parent_id.to_u64()
     if st.doc.nodes[parent_idx].node_type is .Element {
-        let p_start: u64 = st.doc.nodes[parent_idx].ns_start
-        let p_end: u64 = st.doc.nodes[parent_idx].ns_end
+        let p_start: u64 = st.doc.nodes[parent_idx].ns_start.to_u64()
+        let p_end: u64 = st.doc.nodes[parent_idx].ns_end.to_u64()
         if ns_own_start == ns_own_end {
             elem_ns_start = p_start
             elem_ns_end = p_end
         } else {
             for k in p_start..p_end {
-                let p_ns_idx: u64 = st.doc.ns_bindings[k]
-                let p_pref: str = match st.doc.namespaces[p_ns_idx].prefix {
-                    .Some(s) => s.clone(),
-                    .None => "",
+                let p_ns_idx: u32 = st.doc.ns_bindings[k]
+                let overridden: bool = match st.doc.namespaces[p_ns_idx.to_u64()].prefix {
+                    .Some(s) => {
+                        let sb: [u8] = s
+                        lookup_ns_in_range_bytes(st.doc, ns_own_start, ns_own_end, sb) != NONE_U32
+                    },
+                    .None => {
+                        let eb: [u8] = ""
+                        lookup_ns_in_range_bytes(st.doc, ns_own_start, ns_own_end, eb) != NONE_U32
+                    },
                 }
-                if lookup_ns_in_range(st.doc, ns_own_start, ns_own_end, p_pref) is .None {
+                if !overridden {
                     st.doc.ns_bindings.push(p_ns_idx)
                 }
             }
@@ -929,59 +1259,94 @@ priv fn parse_start_or_empty_tag(mut st: ParserState, src: str, pos: u64, end: u
     }
 
     // Resolve tag namespace
-    let tag_ns_idx: Option<u64> = if tag_prefix == "xml" {
-        .Some(0u64)
-    } else if tag_prefix.is_empty() {
-        match lookup_ns_in_range(st.doc, elem_ns_start, elem_ns_end, "") {
-            .Some(idx) => if st.doc.namespaces[idx].uri.is_empty() { .None } else { .Some(idx) },
-            .None => .None,
-        }
+    let tag_ns_idx: u32 = if is_xml_bytes(tag_pref_bs) {
+        0u32
+    } else if tp0 == tp1 {
+        let eb: [u8] = ""
+        let idx: u32 = lookup_ns_in_range_bytes(st.doc, elem_ns_start, elem_ns_end, eb)
+        if idx != NONE_U32 && !st.doc.namespaces[idx.to_u64()].uri.is_empty() { idx } else { NONE_U32 }
     } else {
-        match lookup_ns_in_range(st.doc, elem_ns_start, elem_ns_end, tag_prefix) {
-            .Some(idx) => .Some(idx),
-            .None => fail .UnknownNamespace { prefix: tag_prefix, pos: compute_text_pos(st.doc.source, err_base + pos + 1u64) },
+        let idx: u32 = lookup_ns_in_range_bytes(st.doc, elem_ns_start, elem_ns_end, tag_pref_bs)
+        if idx == NONE_U32 {
+            fail .UnknownNamespace { prefix: src[tp0..tp1].clone(), pos: compute_text_pos(st.doc.source, err_base + pos + 1u64) }
         }
+        idx
     }
 
-    // Resolve attributes and check expanded-name uniqueness
+    // Resolve attributes and check expanded-name uniqueness (zero-alloc)
     let attr_start_idx: u64 = st.doc.attributes.len()
-    if attr_start_idx + pending_attrs.len() > st.opts.max_total_attributes {
+    let pa_len: u64 = st.pending_attrs.len()
+    if attr_start_idx + pa_len > st.opts.max_total_attributes {
         fail .AttributesLimitReached { pos: compute_text_pos(st.doc.source, err_base + pos) }
     }
-    for pa in move pending_attrs {
-        let a_ns_idx: Option<u64> = if pa.prefix == "xml" {
-            .Some(0u64)
-        } else if pa.prefix.is_empty() {
+    for pa_i in 0u64..pa_len {
+        let pa: PendingAttr = st.pending_attrs[pa_i]
+        let name_owned: bool = (pa.flags & ATTR_FLAG_NAME_OWNED) != 0u32
+        let a_ns_idx: u32 = if (pa.flags & ATTR_FLAG_HAS_PREFIX) == 0u32 {
             // Unprefixed attributes NEVER inherit default namespace (Namespaces in XML 1.0 §6.2)
-            .None
+            NONE_U32
         } else {
-            match lookup_ns_in_range(st.doc, elem_ns_start, elem_ns_end, pa.prefix) {
-                .Some(idx) => .Some(idx),
-                .None => fail .UnknownNamespace { prefix: pa.prefix, pos: compute_text_pos(st.doc.source, pa.span.start) },
+            let p_bs: [u8] = if name_owned {
+                let ob: [u8] = st.doc.owned_text
+                ob[pa.prefix_start.to_u64()..pa.prefix_end.to_u64()]
+            } else {
+                bs[pa.prefix_start.to_u64()..pa.prefix_end.to_u64()]
+            }
+            if is_xml_bytes(p_bs) {
+                0u32
+            } else {
+                let idx: u32 = lookup_ns_in_range_bytes(st.doc, elem_ns_start, elem_ns_end, p_bs)
+                if idx == NONE_U32 {
+                    let pstr: str = if name_owned {
+                        st.doc.owned_text[pa.prefix_start.to_u64()..pa.prefix_end.to_u64()].clone()
+                    } else {
+                        src[pa.prefix_start.to_u64()..pa.prefix_end.to_u64()].clone()
+                    }
+                    fail .UnknownNamespace { prefix: pstr, pos: compute_text_pos(st.doc.source, pa.span_start.to_u64()) }
+                }
+                idx
             }
         }
-        let a_uri: str = match a_ns_idx {
-            .Some(idx) => st.doc.namespaces[idx].uri.clone(),
-            .None => "",
-        }
-        for existing_i in attr_start_idx..st.doc.attributes.len() {
-            if st.doc.attributes[existing_i].local == pa.local {
-                let ex_uri: str = match st.doc.attributes[existing_i].namespace_idx {
-                    .Some(idx) => st.doc.namespaces[idx].uri.clone(),
-                    .None => "",
-                }
-                if ex_uri == a_uri {
-                    fail .DuplicatedAttribute { name: pa.local, pos: compute_text_pos(st.doc.source, pa.span.start) }
+        let cur_attr_len: u64 = st.doc.attributes.len()
+        if cur_attr_len > attr_start_idx {
+            let loc_bs: [u8] = if name_owned {
+                let ob: [u8] = st.doc.owned_text
+                ob[pa.local_start.to_u64()..pa.local_end.to_u64()]
+            } else {
+                bs[pa.local_start.to_u64()..pa.local_end.to_u64()]
+            }
+            for existing_i in attr_start_idx..cur_attr_len {
+                let ex: AttrRecord = st.doc.attributes[existing_i]
+                if doc_attr_local_eq_bytes(st.doc, ex, loc_bs) {
+                    let same_ns: bool = if a_ns_idx == ex.namespace_idx {
+                        true
+                    } else if a_ns_idx != NONE_U32 && ex.namespace_idx != NONE_U32 {
+                        st.doc.namespaces[a_ns_idx.to_u64()].uri == st.doc.namespaces[ex.namespace_idx.to_u64()].uri
+                    } else {
+                        false
+                    }
+                    if same_ns {
+                        let lstr: str = if name_owned {
+                            st.doc.owned_text[pa.local_start.to_u64()..pa.local_end.to_u64()].clone()
+                        } else {
+                            src[pa.local_start.to_u64()..pa.local_end.to_u64()].clone()
+                        }
+                        fail .DuplicatedAttribute { name: lstr, pos: compute_text_pos(st.doc.source, pa.span_start.to_u64()) }
+                    }
                 }
             }
         }
-        let p_opt: Option<str> = if pa.prefix.is_empty() { .None } else { .Some(pa.prefix) }
         st.doc.attributes.push(AttrRecord {
             namespace_idx: a_ns_idx,
-            prefix: p_opt,
-            local: pa.local,
-            value: pa.value,
-            span: pa.span,
+            flags: pa.flags,
+            prefix_start: pa.prefix_start,
+            prefix_end: pa.prefix_end,
+            local_start: pa.local_start,
+            local_end: pa.local_end,
+            val_start: pa.val_start,
+            val_end: pa.val_end,
+            span_start: pa.span_start,
+            span_end: pa.span_end,
         })
     }
     let attr_end_idx: u64 = st.doc.attributes.len()
@@ -992,35 +1357,54 @@ priv fn parse_start_or_empty_tag(mut st: ParserState, src: str, pos: u64, end: u
         fail .DepthLimitReached { pos: compute_text_pos(st.doc.source, err_base + pos) }
     }
 
-    let tag_prefix_opt: Option<str> = if tag_prefix.is_empty() { .None } else { .Some(tag_prefix.clone()) }
+    let has_tp: bool = tp0 < tp1
+    let (m0, m1): (u32, u32) = if in_entity {
+        intern_owned_slice(mut st.doc, src, tl0, tl1)
+    } else {
+        (tl0.to_u32(), tl1.to_u32())
+    }
+    let (e0, e1): (u32, u32) = if !has_tp {
+        (0u32, 0u32)
+    } else if in_entity {
+        intern_owned_slice(mut st.doc, src, tp0, tp1)
+    } else {
+        (tp0.to_u32(), tp1.to_u32())
+    }
+    let nflags: u8 = (if has_tp { NODE_FLAG_HAS_PREFIX } else { 0u8 })
+        | (if in_entity { NODE_FLAG_MAIN_OWNED | NODE_FLAG_EXTRA_OWNED } else { 0u8 })
     let elem_rec: NodeRecord = NodeRecord {
         node_type: .Element,
-        parent: .None,
-        first_child: .None,
-        last_child: .None,
-        prev_sibling: .None,
-        next_sibling: .None,
-        next_subtree: .None,
+        flags: nflags,
+        parent: NONE_U32,
+        first_child: NONE_U32,
+        last_child: NONE_U32,
+        prev_sibling: NONE_U32,
+        next_sibling: NONE_U32,
+        next_subtree: NONE_U32,
         namespace_idx: tag_ns_idx,
-        prefix: tag_prefix_opt,
-        local: tag_local.clone(),
-        attr_start: attr_start_idx,
-        attr_end: attr_end_idx,
-        ns_start: elem_ns_start,
-        ns_end: elem_ns_end,
-        text: "",
-        pi_value: .None,
-        span: Span.new(err_base + pos, err_base + i),
+        attr_start: attr_start_idx.to_u32(),
+        attr_end: attr_end_idx.to_u32(),
+        ns_start: elem_ns_start.to_u32(),
+        ns_end: elem_ns_end.to_u32(),
+        main_start: m0,
+        main_end: m1,
+        extra_start: e0,
+        extra_end: e1,
+        span_start: (err_base + pos).to_u32(),
+        span_end: (err_base + i).to_u32(),
     }
-    let elem_id: NodeId = append_node(mut st, move elem_rec, true, err_base + pos)?
+    let elem_id: u32 = append_node(mut st, move elem_rec, true, err_base + pos)?
     if is_empty {
         st.awaiting_subtree.push(elem_id)
     } else {
         st.open_stack.push(OpenElement {
             id: elem_id,
-            prefix: tag_prefix,
-            local: tag_local,
-            open_pos: err_base + pos,
+            flags: nflags,
+            prefix_start: e0,
+            prefix_end: e1,
+            local_start: m0,
+            local_end: m1,
+            open_pos: (err_base + pos).to_u32(),
         })
         st.parent_id = elem_id
     }
@@ -1035,11 +1419,11 @@ priv fn format_qname(prefix: str, local: str) -> str {
     }
 }
 
-priv fn parse_close_tag(mut st: ParserState, src: str, pos: u64, end: u64, err_base: u64) -> u64 fails { Error } {
+priv fn parse_close_tag(mut st: ParserState, src: str, bs: [u8], pos: u64, end: u64, err_base: u64) -> u64 fails { Error } {
     st.last_was_text = false
-    let (cprefix, clocal, after_qname) = read_qname(src, pos + 2u64, end, st.doc.source, err_base)?
-    let i: u64 = skip_ws(src, after_qname, end)
-    if i >= end || src.byte(i) != 62u8 {
+    let (cp0, cp1, cl0, cl1, after_qname) = read_qname_spans(src, bs, pos + 2u64, end, st.doc.source, err_base)?
+    let i: u64 = skip_ws_bytes(bs, after_qname, end)
+    if i >= end || bs[i] != 62u8 {
         fail .MalformedSyntax { message: "expected '>' in close tag", pos: compute_text_pos(st.doc.source, err_base + i) }
     }
     let close_end: u64 = i + 1u64
@@ -1049,74 +1433,114 @@ priv fn parse_close_tag(mut st: ParserState, src: str, pos: u64, end: u64, err_b
         }
         fail .UnexpectedCloseTag {
             expected: "",
-            actual: format_qname(cprefix, clocal),
+            actual: format_qname(src[cp0..cp1].clone(), src[cl0..cl1].clone()),
             pos: compute_text_pos(st.doc.source, err_base + pos),
         }
     }
     let top: OpenElement = st.open_stack.pop() catch {
         _ => fail .UnexpectedEntityCloseTag { pos: compute_text_pos(st.doc.source, err_base + pos) },
     }
-    if top.prefix != cprefix || top.local != clocal {
+    let top_owned: bool = (top.flags & NODE_FLAG_MAIN_OWNED) != 0u8
+    let top_bs: [u8] = if top_owned { st.doc.owned_text } else { st.doc.source }
+    let pref_ok: bool = if (top.flags & NODE_FLAG_HAS_PREFIX) != 0u8 {
+        std.bytes.eq(top_bs[top.prefix_start.to_u64()..top.prefix_end.to_u64()], bs[cp0..cp1])
+    } else {
+        cp0 == cp1
+    }
+    let local_ok: bool = pref_ok && std.bytes.eq(top_bs[top.local_start.to_u64()..top.local_end.to_u64()], bs[cl0..cl1])
+    if !local_ok {
+        let exp_p: str = if (top.flags & NODE_FLAG_HAS_PREFIX) != 0u8 {
+            if top_owned { st.doc.owned_text[top.prefix_start.to_u64()..top.prefix_end.to_u64()].clone() }
+            else { st.doc.source[top.prefix_start.to_u64()..top.prefix_end.to_u64()].clone() }
+        } else {
+            ""
+        }
+        let exp_l: str = if top_owned {
+            st.doc.owned_text[top.local_start.to_u64()..top.local_end.to_u64()].clone()
+        } else {
+            st.doc.source[top.local_start.to_u64()..top.local_end.to_u64()].clone()
+        }
         fail .UnexpectedCloseTag {
-            expected: format_qname(top.prefix, top.local),
-            actual: format_qname(cprefix, clocal),
+            expected: format_qname(exp_p, exp_l),
+            actual: format_qname(src[cp0..cp1].clone(), src[cl0..cl1].clone()),
             pos: compute_text_pos(st.doc.source, err_base + pos),
         }
     }
-    let old_start: u64 = st.doc.nodes[top.id.index].span.start
-    st.doc.nodes[top.id.index].span = Span.new(old_start, err_base + close_end)
+    st.doc.nodes[top.id.to_u64()].span_end = (err_base + close_end).to_u32()
     st.awaiting_subtree.push(top.id)
-    st.parent_id = match st.doc.nodes[top.id.index].parent {
-        .Some(pid) => pid,
-        .None => NodeId.root(),
-    }
+    let par: u32 = st.doc.nodes[top.id.to_u64()].parent
+    st.parent_id = if par != NONE_U32 { par } else { 0u32 }
     close_end
 }
 
-/// Parses character data text up to the next `<`, expanding references and validating XML 1.0 chars.
-priv fn parse_text_segment(mut st: ParserState, src: str, pos: u64, end: u64, err_base: u64) -> u64 fails { Error } {
+/// Parses character data text up to the next `<`, expanding references and validating XML 1.0 chars in one pass.
+priv fn parse_text_segment(mut st: ParserState, src: str, bs: [u8], pos: u64, end: u64, err_base: u64, in_entity: bool) -> u64 fails { Error } {
     let seg_start: u64 = pos
-    let i: u64 = pos
-    while i < end && src.byte(i) != 60u8 { // '<'
-        if i + 2u64 < end && src.byte(i) == 93u8 && src.byte(i + 1u64) == 93u8 && src.byte(i + 2u64) == 62u8 {
-            fail .InvalidCharacterData { pos: compute_text_pos(st.doc.source, err_base + i) }
-        }
-        i += 1u64
-    }
-    let seg_end: u64 = i
     // Outside the root element, only XML whitespace is permitted.
-    if st.parent_id.index == 0u64 {
-        for k in seg_start..seg_end {
-            if !is_xml_space_byte(src.byte(k)) {
+    if st.parent_id == 0u32 {
+        let k: u64 = seg_start
+        while k < end && bs[k] != 60u8 {
+            if !is_xml_space_byte(bs[k]) {
+                if k + 2u64 < end && bs[k] == 93u8 && bs[k + 1u64] == 93u8 && bs[k + 2u64] == 62u8 {
+                    fail .InvalidCharacterData { pos: compute_text_pos(st.doc.source, err_base + k) }
+                }
                 fail .MalformedSyntax { message: "unexpected character data outside root element", pos: compute_text_pos(st.doc.source, err_base + k) }
             }
+            k += 1u64
         }
+        return k
+    }
+
+    // Single-pass scan validating XML 1.0 chars, forbidding `]]>`, and detecting `&`/`\r`
+    let i: u64 = seg_start
+    let first_special: u64 = end
+    while i < end {
+        let cls: u8 = XML_TEXT_STOP[bs[i].to_u64()]
+        if cls == 0u8 {
+            i += 1u64
+        } else if cls == 1u8 { // '<'
+            break
+        } else if cls == 2u8 { // '&' or '\r'
+            if first_special == end {
+                first_special = i
+            }
+            i += 1u64
+        } else if cls == 3u8 { // ']'
+            if i + 2u64 < end && bs[i + 1u64] == 93u8 && bs[i + 2u64] == 62u8 {
+                fail .InvalidCharacterData { pos: compute_text_pos(st.doc.source, err_base + i) }
+            }
+            i += 1u64
+        } else if cls == 4u8 { // 0xEF
+            if i + 2u64 < end && bs[i + 1u64] == 0xBFu8 && (bs[i + 2u64] == 0xBEu8 || bs[i + 2u64] == 0xBFu8) {
+                let cp: u32 = if bs[i + 2u64] == 0xBEu8 { 0xFFFEu32 } else { 0xFFFFu32 }
+                fail .NonXmlChar { scalar: cp, pos: compute_text_pos(st.doc.source, err_base + i) }
+            }
+            i += 1u64
+        } else { // cls == 5: illegal ctrl byte
+            fail .NonXmlChar { scalar: bs[i].to_u32(), pos: compute_text_pos(st.doc.source, err_base + i) }
+        }
+    }
+    let seg_end: u64 = i
+    if first_special == end {
+        // Fast path: already validated, zero `&`, zero `\r`, zero copy!
+        append_text_span(mut st, src, seg_start, seg_end, in_entity, err_base + seg_start, err_base + seg_end)?
         return seg_end
     }
-    // Fast path: no `&` and no `\r`
-    let has_special: bool = for k in seg_start..seg_end {
-        let b: u8 = src.byte(k)
-        if b == 38u8 || b == 0x0Du8 { break true }
-    } else {
-        false
-    }
-    if !has_special {
-        validate_xml_slice(src, seg_start, seg_end)?
-        append_text_node(mut st, src[seg_start..seg_end].clone(), Span.new(err_base + seg_start, err_base + seg_end))?
-        return seg_end
-    }
-    // Slow path: decode references & normalize line endings
+    // Slow path: decode references & normalize line endings (all non-`&`/`\r` chars already validated!)
     let buf: str = std.text.with_capacity(seg_end - seg_start)
-    let j: u64 = seg_start
+    if first_special > seg_start {
+        buf.push(src[seg_start..first_special])
+    }
+    let j: u64 = first_special
     while j < seg_end {
-        let b: u8 = src.byte(j)
+        let b: u8 = bs[j]
         if b == 38u8 { // '&'
-            let (ch_opt, ent_opt, next_j) = parse_reference(src, j, seg_end, st.doc.source, err_base)?
+            let (ch_opt, ent_opt, next_j) = parse_reference(src, bs, j, seg_end, st.doc.source, err_base)?
             match ch_opt {
                 .Some(cp) => std.text.push_scalar(mut buf, cp),
                 .None => {
                     if !buf.is_empty() {
-                        append_text_node(mut st, buf, Span.new(err_base + seg_start, err_base + j))?
+                        append_text_str(mut st, buf, err_base + seg_start, err_base + j)?
                         buf = ""
                     }
                     let .Some(ent_name) = ent_opt else {
@@ -1131,96 +1555,103 @@ priv fn parse_text_segment(mut st: ParserState, src: str, pos: u64, end: u64, er
                     st.entity_output_bytes += ent_val.len()
                     push_entity_guard(mut st, ent_name, err_base + j)?
                     defer pop_entity_guard(mut st)
-                    parse_content_loop(mut st, ent_val, 0u64, ent_val.len(), err_base + j)?
+                    let ebs: [u8] = ent_val
+                    parse_content_loop(mut st, ent_val, ebs, 0u64, ebs.len, err_base + j, true)?
                 },
             }
             j = next_j
         } else if b == 0x0Du8 {
             buf.push_byte(0x0Au8)
-            if j + 1u64 < seg_end && src.byte(j + 1u64) == 0x0Au8 {
+            if j + 1u64 < seg_end && bs[j + 1u64] == 0x0Au8 {
                 j += 2u64
             } else {
                 j += 1u64
             }
-        } else if b < 128u8 {
-            if b < 0x20u8 && !is_xml_space_byte(b) {
-                fail .NonXmlChar { scalar: b.to_u32(), pos: compute_text_pos(st.doc.source, err_base + j) }
-            }
-            buf.push_byte(b)
-            j += 1u64
         } else {
-            let d: std.text.Decoded = std.text.decode_char(src, j)
-            if !is_xml_char(d.c) {
-                fail .NonXmlChar { scalar: d.c, pos: compute_text_pos(st.doc.source, err_base + j) }
-            }
-            buf.push(src[j..j + d.len])
-            j += d.len
+            let run_end: u64 = std.bytes.find_byte2(bs, j, seg_end, 38u8, 0x0Du8)
+            buf.push(src[j..run_end])
+            j = run_end
         }
     }
     if !buf.is_empty() {
-        append_text_node(mut st, buf, Span.new(err_base + seg_start, err_base + seg_end))?
+        append_text_str(mut st, buf, err_base + seg_start, err_base + seg_end)?
     }
     seg_end
 }
 
-priv fn parse_content_loop(mut st: ParserState, src: str, start: u64, end: u64, err_base: u64) fails { Error } {
+priv fn parse_content_loop(mut st: ParserState, src: str, bs: [u8], start: u64, end: u64, err_base: u64, in_entity: bool) fails { Error } {
     let i: u64 = start
     while i < end {
-        if src.byte(i) == 60u8 { // '<'
+        if bs[i] == 60u8 { // '<'
             if i + 1u64 >= end {
                 fail .UnexpectedEndOfStream { pos: compute_text_pos(st.doc.source, err_base + i) }
             }
-            let b1: u8 = src.byte(i + 1u64)
+            let b1: u8 = bs[i + 1u64]
             if b1 == 47u8 { // '</'
-                i = parse_close_tag(mut st, src, i, end, err_base)?
+                i = parse_close_tag(mut st, src, bs, i, end, err_base)?
             } else if b1 == 33u8 { // '<!'
-                if i + 4u64 <= end && src[i..i + 4u64] == "<!--" {
-                    i = parse_comment(mut st, src, i, end, err_base, true)?
-                } else if i + 9u64 <= end && src[i..i + 9u64] == "<![CDATA[" {
-                    if st.parent_id.index == 0u64 {
+                if i + 4u64 <= end && bs[i + 2u64] == 45u8 && bs[i + 3u64] == 45u8 {
+                    i = parse_comment(mut st, src, bs, i, end, err_base, true, in_entity)?
+                } else if i + 9u64 <= end && std.bytes.eq(bs[i..i + 9u64], "<![CDATA[") {
+                    if st.parent_id == 0u32 {
                         fail .MalformedSyntax { message: "CDATA outside root element", pos: compute_text_pos(st.doc.source, err_base + i) }
                     }
-                    i = parse_cdata(mut st, src, i, end, err_base)?
-                } else if i + 9u64 <= end && src[i..i + 9u64] == "<!DOCTYPE" {
-                    if err_base > 0u64 || st.parent_id.index != 0u64 {
+                    i = parse_cdata(mut st, src, bs, i, end, err_base, in_entity)?
+                } else if i + 9u64 <= end && std.bytes.eq(bs[i..i + 9u64], "<!DOCTYPE") {
+                    if err_base > 0u64 || st.parent_id != 0u32 {
                         fail .MalformedSyntax { message: "DOCTYPE only allowed in document prolog", pos: compute_text_pos(st.doc.source, err_base + i) }
                     }
-                    i = parse_doctype(mut st, src, i, end)?
+                    i = parse_doctype(mut st, src, bs, i, end)?
                 } else {
                     fail .MalformedSyntax { message: "unknown declaration construct", pos: compute_text_pos(st.doc.source, err_base + i) }
                 }
             } else if b1 == 63u8 { // '<?'
-                i = parse_pi(mut st, src, i, end, err_base, true)?
+                i = parse_pi(mut st, src, bs, i, end, err_base, true, in_entity)?
             } else {
-                i = parse_start_or_empty_tag(mut st, src, i, end, err_base)?
+                i = parse_start_or_empty_tag(mut st, src, bs, i, end, err_base, in_entity)?
             }
         } else {
-            i = parse_text_segment(mut st, src, i, end, err_base)?
+            i = parse_text_segment(mut st, src, bs, i, end, err_base, in_entity)?
         }
     }
 }
 
 /// Core internal parse driver over a decoded UTF-8 XML string.
 priv fn parse_utf8_internal(text: str, enc: xml_encoding.encoding.Encoding, opts: ParsingOptions) -> Document fails { Error } {
-    // Strip optional leading UTF-8 BOM (`U+FEFF`) when parsing from `str`
-    let clean: str = if text.len() >= 3u64 && text.byte(0u64) == 0xEFu8 && text.byte(1u64) == 0xBBu8 && text.byte(2u64) == 0xBFu8 {
-        text[3u64..text.len()].clone()
-    } else {
-        text.clone()
+    let raw_bs: [u8] = text
+    let has_bom: bool = raw_bs.len >= 3u64 && raw_bs[0u64] == 0xEFu8 && raw_bs[1u64] == 0xBBu8 && raw_bs[2u64] == 0xBFu8
+    if has_bom {
+        let clean: str = text[3u64..raw_bs.len].clone()
+        let st: ParserState = new_parser_state(clean.clone(), enc, opts)
+        let bs: [u8] = clean
+        let pos: u64 = 0u64
+        let end: u64 = bs.len
+        if end >= 6u64 && std.bytes.eq(bs[0u64..5u64], "<?xml") && is_xml_space_byte(bs[5u64]) {
+            pos = parse_xml_decl(mut st, clean, bs, 0u64, end)?
+        }
+        parse_content_loop(mut st, clean, bs, pos, end, 0u64, false)?
+        if !st.seen_root_element {
+            fail .NoRootNode
+        }
+        if !st.open_stack.is_empty() {
+            let open_pos: u64 = st.open_stack[st.open_stack.len() - 1u64].open_pos.to_u64()
+            fail .UnclosedRootNode { pos: compute_text_pos(st.doc.source, open_pos) }
+        }
+        return st.doc
     }
-    let st: ParserState = new_parser_state(clean, enc, opts)
+    // Zero extra source clone when no BOM is present: borrow `text`, clone once into `doc.source`.
+    let st: ParserState = new_parser_state(text.clone(), enc, opts)
     let pos: u64 = 0u64
-    let end: u64 = clean.len()
-    // Optional XML declaration at start of document
-    if end >= 6u64 && clean[0u64..5u64] == "<?xml" && is_xml_space_byte(clean.byte(5u64)) {
-        pos = parse_xml_decl(mut st, clean, 0u64, end)?
+    let end: u64 = raw_bs.len
+    if end >= 6u64 && std.bytes.eq(raw_bs[0u64..5u64], "<?xml") && is_xml_space_byte(raw_bs[5u64]) {
+        pos = parse_xml_decl(mut st, text, raw_bs, 0u64, end)?
     }
-    parse_content_loop(mut st, clean, pos, end, 0u64)?
+    parse_content_loop(mut st, text, raw_bs, pos, end, 0u64, false)?
     if !st.seen_root_element {
         fail .NoRootNode
     }
     if !st.open_stack.is_empty() {
-        let open_pos: u64 = st.open_stack[st.open_stack.len() - 1u64].open_pos
+        let open_pos: u64 = st.open_stack[st.open_stack.len() - 1u64].open_pos.to_u64()
         fail .UnclosedRootNode { pos: compute_text_pos(st.doc.source, open_pos) }
     }
     st.doc

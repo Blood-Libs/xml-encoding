@@ -296,40 +296,82 @@ pub fn Decoder.decode_chunk(mut d: Decoder, src: [u8], is_last: bool, mut out: s
     err_here
 }
 
+priv fn decode_oneshot_raw(enc: Encoding, bytes: [u8]) -> DecodeResult {
+    match enc {
+        .Utf8 => {
+            let (text, had_errors) = utf8_decode_oneshot(bytes)
+            DecodeResult { text, encoding: enc, had_errors }
+        },
+        .Utf16Le => {
+            let (text, had_errors) = utf16_decode_oneshot(bytes, false)
+            DecodeResult { text, encoding: enc, had_errors }
+        },
+        .Utf16Be => {
+            let (text, had_errors) = utf16_decode_oneshot(bytes, true)
+            DecodeResult { text, encoding: enc, had_errors }
+        },
+        .ShiftJis => {
+            let (text, had_errors) = shift_jis_decode_oneshot(bytes)
+            DecodeResult { text, encoding: enc, had_errors }
+        },
+        .Gbk | .Gb18030 => {
+            let (text, had_errors) = gb18030_decode_oneshot(bytes)
+            DecodeResult { text, encoding: enc, had_errors }
+        },
+        .Replacement => {
+            if bytes.len == 0u64 {
+                DecodeResult { text: "", encoding: enc, had_errors: false }
+            } else {
+                DecodeResult { text: "\u{FFFD}", encoding: enc, had_errors: true }
+            }
+        },
+        .EucJp | .Iso2022Jp | .Big5 | .EucKr => {
+            let dec: Decoder = enc.new_decoder_without_bom_handling()
+            let out: str = std.text.with_capacity(bytes.len + (bytes.len >> 1u64) + 16u64)
+            let err: bool = dec.decode_chunk(bytes, true, mut out)
+            DecodeResult { text: out, encoding: enc, had_errors: err }
+        },
+        _ => {
+            let (text, had_errors) = single_byte_decode_oneshot(enc, bytes)
+            DecodeResult { text, encoding: enc, had_errors }
+        },
+    }
+}
+
 /// Decodes `bytes` in one shot with BOM sniffing (WHATWG `decode` algorithm).
 pub fn Encoding.decode(enc: Encoding, bytes: [u8]) -> DecodeResult {
-    let dec: Decoder = enc.new_decoder()
-    let out: str = std.text.with_capacity(bytes.len)
-    let err: bool = dec.decode_chunk(bytes, true, mut out)
-    DecodeResult {
-        text: out,
-        encoding: dec.encoding(),
-        had_errors: err,
+    match Encoding.for_bom(bytes) {
+        .Some(bom) => decode_oneshot_raw(bom.encoding, bytes[bom.len..bytes.len]),
+        .None => decode_oneshot_raw(enc, bytes),
     }
 }
 
 /// Decodes `bytes` in one shot, removing a BOM only if it matches `enc` (`UTF-8`/`UTF-16LE`/`UTF-16BE`).
 pub fn Encoding.decode_with_bom_removal(enc: Encoding, bytes: [u8]) -> DecodeResult {
-    let dec: Decoder = enc.new_decoder_with_bom_removal()
-    let out: str = std.text.with_capacity(bytes.len)
-    let err: bool = dec.decode_chunk(bytes, true, mut out)
-    DecodeResult {
-        text: out,
-        encoding: enc,
-        had_errors: err,
+    let payload: [u8] = match enc {
+        .Utf8 => if bytes.len >= 3u64 && bytes[0u64] == 0xEFu8 && bytes[1u64] == 0xBBu8 && bytes[2u64] == 0xBFu8 {
+            bytes[3u64..bytes.len]
+        } else {
+            bytes
+        },
+        .Utf16Le => if bytes.len >= 2u64 && bytes[0u64] == 0xFFu8 && bytes[1u64] == 0xFEu8 {
+            bytes[2u64..bytes.len]
+        } else {
+            bytes
+        },
+        .Utf16Be => if bytes.len >= 2u64 && bytes[0u64] == 0xFEu8 && bytes[1u64] == 0xFFu8 {
+            bytes[2u64..bytes.len]
+        } else {
+            bytes
+        },
+        _ => bytes,
     }
+    decode_oneshot_raw(enc, payload)
 }
 
 /// Decodes `bytes` in one shot without any BOM sniffing or stripping.
 pub fn Encoding.decode_without_bom_handling(enc: Encoding, bytes: [u8]) -> DecodeResult {
-    let dec: Decoder = enc.new_decoder_without_bom_handling()
-    let out: str = std.text.with_capacity(bytes.len)
-    let err: bool = dec.decode_chunk(bytes, true, mut out)
-    DecodeResult {
-        text: out,
-        encoding: enc,
-        had_errors: err,
-    }
+    decode_oneshot_raw(enc, bytes)
 }
 
 /// Encodes `text` using `enc`. Unmappable scalars are replaced with `?` (`0x3F`) and `had_unmappable` is set to `true`.
