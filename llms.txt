@@ -1,0 +1,36 @@
+# xml-encoding (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) immutable XML 1.0 DOM + XPath 1.0 and WHATWG Encoding Standard (40 encodings + CJK)
+
+- Version: v0.2.0
+- Package name: xml_encoding
+- Install: `blood pkg add github:Blood-Libs/xml-encoding@v0.2.0 --name xml_encoding`
+- License: Apache-2.0
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Parsers & Compilers
+- Repository: https://github.com/Blood-Libs/xml-encoding
+- Docs: https://blood-libs.github.io/xml-encoding/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 1.097 ms vs Rust 1.281 ms (1.17x Rust/Blood)
+- WASM32: Blood 1.825 ms vs Rust 1.389 ms
+- Native ELF: Blood 456.6 KiB vs Rust 533.0 KiB (-14%)
+- Peak RSS: Blood 3808 KiB vs Rust 4220 KiB (-10%)
+
+## Modules (15 source files, 9817 LOC, 1 pub fn)
+- `encoding/cjk.blood` (1954 LOC, 0 pub fn, 0 pub types)
+- `encoding/decoder.blood` (434 LOC, 0 pub fn, 1 pub types)
+- `encoding/single_byte.blood` (211 LOC, 0 pub fn, 0 pub types)
+- `encoding/tables_cjk.blood` (70 LOC, 0 pub fn, 0 pub types)
+- `encoding/tables_sb.blood` (156 LOC, 0 pub fn, 0 pub types)
+- `encoding/types.blood` (420 LOC, 1 pub fn, 45 pub types)
+- `encoding/utf.blood` (406 LOC, 0 pub fn, 0 pub types)
+- `xml_dom/chars.blood` (217 LOC, 0 pub fn, 0 pub types)
+- `xml_dom/dom.blood` (542 LOC, 0 pub fn, 0 pub types)
+- `xml_dom/encoding_sniff.blood` (156 LOC, 0 pub fn, 0 pub types)
+- `xml_dom/parser.blood` (1658 LOC, 0 pub fn, 0 pub types)
+- `xml_dom/types.blood` (424 LOC, 0 pub fn, 14 pub types)
+- `xml_dom/xpath_ast.blood` (140 LOC, 0 pub fn, 4 pub types)
+- `xml_dom/xpath_eval.blood` (1062 LOC, 0 pub fn, 0 pub types)
+- `xml_dom/xpath_parser.blood` (658 LOC, 0 pub fn, 0 pub types)
